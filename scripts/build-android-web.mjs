@@ -6,34 +6,39 @@ const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const outputDir = path.join(root, "www");
 
 const runtimeFiles = ["index.html", "app.js", "styles.css"];
-const runtimeDirectories = ["assets"];
 const runtimeDataFiles = [
   "device-info.json",
   "points-manifest.json",
   "reference-points.json",
   "responsibility-zones.json",
-  "search-index.json",
-  "sync-data.json"
+  "search-index.json"
 ];
 
-function includeRuntimeAsset(source) {
-  return !path.basename(source).startsWith("._") &&
-    !source.includes(`${path.sep}png-backup${path.sep}`);
+function includeFloorAsset(source) {
+  const base = path.basename(source);
+  if (base.startsWith("._")) return false;
+  if (source.includes(`${path.sep}png-backup`) || source.includes(`${path.sep}mobile`)) return false;
+  if (source === path.join(root, "assets", "floors")) return true;
+  const ext = path.extname(base).toLowerCase();
+  return ext === ".jpg" || ext === ".jpeg" || ext === ".webp" || base === "manifest.json";
+}
+
+function includeRuntimeData(source) {
+  return !path.basename(source).startsWith("._");
 }
 
 await rm(outputDir, { recursive: true, force: true });
 await mkdir(path.join(outputDir, "data"), { recursive: true });
+await mkdir(path.join(outputDir, "assets", "floors"), { recursive: true });
 
 for (const file of runtimeFiles) {
   await cp(path.join(root, file), path.join(outputDir, file));
 }
 
-for (const directory of runtimeDirectories) {
-  await cp(path.join(root, directory), path.join(outputDir, directory), {
-    recursive: true,
-    filter: includeRuntimeAsset
-  });
-}
+await cp(path.join(root, "assets", "floors"), path.join(outputDir, "assets", "floors"), {
+  recursive: true,
+  filter: includeFloorAsset
+});
 
 for (const file of runtimeDataFiles) {
   await cp(path.join(root, "data", file), path.join(outputDir, "data", file));
@@ -41,7 +46,7 @@ for (const file of runtimeDataFiles) {
 
 await cp(path.join(root, "data", "drawings"), path.join(outputDir, "data", "drawings"), {
   recursive: true,
-  filter: includeRuntimeAsset
+  filter: includeRuntimeData
 });
 
 const indexPath = path.join(outputDir, "index.html");
@@ -50,7 +55,7 @@ await writeFile(
   indexPath,
   indexHtml.replace(
     "</head>",
-    '    <meta name="theme-color" content="#0f766e">\n</head>'
+    '    <meta name="theme-color" content="#0f766e">\n  </head>'
   ),
   "utf8"
 );

@@ -4,33 +4,19 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
     <title>行李智查</title>
-    <link rel="stylesheet" href="styles.css?v=20260612-search-results-top">
-    <link rel="preload" href="app.js?v=20260612-hd-web-images" as="script">
+    <link rel="stylesheet" href="styles.css?v=20261212-ui2">
+    <link rel="preload" href="app.js?v=20261212-ui2" as="script">
     <script>
-      // Preload first drawing image so it downloads in parallel with JS
+      // Preload first drawing image and manifests in parallel with JS
       (function(){
         try {
           var DRAWING_IMAGES = { f4:1, f3:1, f2:1, f1:1, b1:1, "f3-transfer":1, "overview-2d":1, "overview-3d":1 };
-          var raw = localStorage.getItem("baggage-point-finder-v1");
-          var drawingId = "f2"; // default
-          if (raw) {
-            var data = JSON.parse(raw);
-            if (data.currentDrawingId && DRAWING_IMAGES[data.currentDrawingId]) {
-              drawingId = data.currentDrawingId;
-            }
-          }
-          var isNative = Boolean(
-            window.Capacitor &&
-            typeof window.Capacitor.isNativePlatform === "function" &&
-            window.Capacitor.isNativePlatform()
-          );
-          var imgPath = isNative
-            ? "assets/floors/" + drawingId + ".png"
-            : "assets/floors/" + drawingId + ".jpg";
+          var drawingId = localStorage.getItem("baggage-point-finder-v1-current-drawing") || "f2";
+          if (!DRAWING_IMAGES[drawingId]) drawingId = "f2";
           var link = document.createElement("link");
           link.rel = "preload";
           link.as = "image";
-          link.href = imgPath;
+          link.href = "assets/floors/" + drawingId + ".jpg?v=4800";
           document.head.appendChild(link);
           function preloadJson(url) {
             return fetch(url).then(function(response) {
@@ -51,28 +37,8 @@
       })();
     </script>
   </head>
-  <body class="auth-locked">
-    <section id="accessGate" class="access-gate" aria-label="访问口令">
-      <form id="accessForm" class="access-card">
-        <h1>行李智查</h1>
-        <p>请输入访问口令</p>
-        <input id="accessCode" type="password" autocomplete="current-password" autofocus>
-        <button type="submit" class="primary">进入</button>
-        <div id="accessError" class="access-error" aria-live="polite"></div>
-      </form>
-    </section>
-    <header class="module-nav" aria-label="培训网站模块">
-      <div>
-        <strong>行李智查</strong>
-        <span>点位与资料库</span>
-      </div>
-      <nav>
-        <button class="module-tab active" type="button" data-module="points">点位图纸</button>
-        <button class="module-tab" type="button" data-module="docs">培训资料</button>
-      </nav>
-    </header>
-
-    <main id="pointModule" class="app-shell module-panel active">
+  <body>
+    <main id="pointModule" class="app-shell">
       <button id="mobileUiToggle" class="mobile-ui-toggle" type="button" aria-pressed="false">隐藏界面</button>
       <aside class="sidebar" aria-label="图纸与搜索">
         <header class="brand">
@@ -189,7 +155,7 @@
       <section class="workspace" aria-label="图纸工作区">
         <div class="topbar">
           <div>
-            <strong id="currentDrawingTitle">B1层</strong>
+            <strong id="currentDrawingTitle">2层</strong>
             <span id="annotationCount">0 个标注</span>
           </div>
           <div id="modeHint" class="mode-hint">拖动画布浏览，滚轮缩放。</div>
@@ -220,46 +186,6 @@
       </section>
     </main>
 
-    <section id="docsModule" class="docs-shell module-panel" aria-label="培训资料库" hidden>
-      <aside class="docs-sidebar">
-        <header class="docs-header">
-          <h2>培训资料</h2>
-          <p>按目录整理 Word 文档，后续可关联点位。</p>
-        </header>
-
-        <section class="panel docs-tree-panel">
-          <div class="section-title">目录</div>
-          <div id="folderTree" class="folder-tree"></div>
-        </section>
-      </aside>
-
-      <main class="docs-workspace">
-        <div class="docs-topbar">
-          <div>
-            <strong id="docsCurrentFolder">全部资料</strong>
-            <span id="docsCount">0 篇文档</span>
-          </div>
-          <input id="docSearchInput" type="search" placeholder="搜索文档标题">
-        </div>
-
-        <div class="docs-content">
-          <section class="doc-list-panel">
-            <div id="docList" class="doc-list"></div>
-          </section>
-          <article class="doc-reader">
-            <div id="docEmptyState" class="doc-empty-state">选择一篇文档查看详情</div>
-            <div id="docReaderContent" hidden>
-              <div class="doc-reader-head">
-                <input id="docTitleInput" type="text" aria-label="文档标题">
-              </div>
-              <div id="docMeta" class="doc-meta"></div>
-              <div id="docBody" class="doc-body"></div>
-            </div>
-          </article>
-        </div>
-      </main>
-    </section>
-
-    <script src="app.js?v=20260612-hd-web-images"></script>
+    <script src="app.js?v=20261212-ui2"></script>
   </body>
 </html>

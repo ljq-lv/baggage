@@ -1,85 +1,85 @@
 {
-  "generatedAt": "2026-06-02T07:21:32.135Z",
-  "drawings": [
+  "drawings" : [
     {
-      "id": "f1",
-      "title": "1层",
-      "pdf": "1层布局图.pdf",
-      "image": "f1.jpg",
-      "mobileImage": "f1.jpg",
-      "pages": 1,
-      "width": 3600,
-      "height": 2547
+      "height" : 3396,
+      "id" : "f1",
+      "image" : "f1.jpg",
+      "mobileImage" : "f1.jpg",
+      "pages" : 1,
+      "pdf" : "1层布局图.pdf",
+      "title" : "1层",
+      "width" : 4800
     },
     {
-      "id": "f2",
-      "title": "2层",
-      "pdf": "2层布局图.pdf",
-      "image": "f2.jpg",
-      "mobileImage": "f2.jpg",
-      "pages": 1,
-      "width": 3600,
-      "height": 2547
+      "height" : 3396,
+      "id" : "f2",
+      "image" : "f2.jpg",
+      "mobileImage" : "f2.jpg",
+      "pages" : 1,
+      "pdf" : "2层布局图.pdf",
+      "title" : "2层",
+      "width" : 4800
     },
     {
-      "id": "overview-2d",
-      "title": "2D总览",
-      "pdf": "2D总布局图.pdf",
-      "image": "overview-2d.jpg",
-      "mobileImage": "overview-2d.jpg",
-      "pages": 1,
-      "width": 3600,
-      "height": 1968
+      "height" : 2623,
+      "id" : "overview-2d",
+      "image" : "overview-2d.jpg",
+      "mobileImage" : "overview-2d.jpg",
+      "pages" : 1,
+      "pdf" : "2D总布局图.pdf",
+      "title" : "2D总览",
+      "width" : 4800
     },
     {
-      "id": "f3",
-      "title": "3层",
-      "pdf": "3层布局图.pdf",
-      "image": "f3.jpg",
-      "mobileImage": "f3.jpg",
-      "pages": 1,
-      "width": 3600,
-      "height": 2547
+      "height" : 3396,
+      "id" : "f3",
+      "image" : "f3.jpg",
+      "mobileImage" : "f3.jpg",
+      "pages" : 1,
+      "pdf" : "3层布局图.pdf",
+      "title" : "3层",
+      "width" : 4800
     },
     {
-      "id": "f3-transfer",
-      "title": "3层开包间",
-      "pdf": "3层布局图（国际转国际开包间）.pdf",
-      "image": "f3-transfer.jpg",
-      "mobileImage": "f3-transfer.jpg",
-      "pages": 1,
-      "width": 3600,
-      "height": 2547
+      "height" : 3396,
+      "id" : "f3-transfer",
+      "image" : "f3-transfer.jpg",
+      "mobileImage" : "f3-transfer.jpg",
+      "pages" : 1,
+      "pdf" : "3层布局图（国际转国际开包间）.pdf",
+      "title" : "3层开包间",
+      "width" : 4800
     },
     {
-      "id": "overview-3d",
-      "title": "3D总览",
-      "pdf": "3D总布局图.pdf",
-      "image": "overview-3d.jpg",
-      "mobileImage": "overview-3d.jpg",
-      "pages": 1,
-      "width": 3600,
-      "height": 2547
+      "height" : 3396,
+      "id" : "overview-3d",
+      "image" : "overview-3d.jpg",
+      "mobileImage" : "overview-3d.jpg",
+      "pages" : 1,
+      "pdf" : "3D总布局图.pdf",
+      "title" : "3D总览",
+      "width" : 4800
     },
     {
-      "id": "f4",
-      "title": "4层",
-      "pdf": "4层布局图.pdf",
-      "image": "f4.jpg",
-      "mobileImage": "f4.jpg",
-      "pages": 1,
-      "width": 3600,
-      "height": 2547
+      "height" : 3396,
+      "id" : "f4",
+      "image" : "f4.jpg",
+      "mobileImage" : "f4.jpg",
+      "pages" : 1,
+      "pdf" : "4层布局图.pdf",
+      "title" : "4层",
+      "width" : 4800
     },
     {
-      "id": "b1",
-      "title": "B1层",
-      "pdf": "B1层布局图.pdf",
-      "image": "b1.jpg",
-      "mobileImage": "b1.jpg",
-      "pages": 1,
-      "width": 3600,
-      "height": 2547
+      "height" : 3396,
+      "id" : "b1",
+      "image" : "b1.jpg",
+      "mobileImage" : "b1.jpg",
+      "pages" : 1,
+      "pdf" : "B1层布局图.pdf",
+      "title" : "B1层",
+      "width" : 4800
     }
-  ]
+  ],
+  "generatedAt" : "2026-12-12T04:31:13.271Z"
 }

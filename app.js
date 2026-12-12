@@ -1,15 +1,12 @@
-﻿(async function () {
+(async function () {
   const STORAGE_KEY = "baggage-point-finder-v1";
-  const DOCS_KEY = "baggage-training-docs-v1";
-  const ACCESS_KEY = STORAGE_KEY + "-access";
-  const ACCESS_PASSPHRASE = "GBIAFMOBHS";
   const DEVICE_INFO_URL = "data/device-info.json";
   const REFERENCE_POINTS_URL = "data/reference-points.json";
   const RESPONSIBILITY_URL = "data/responsibility-zones.json";
   const SVG_NS = "http://www.w3.org/2000/svg";
   const RENDER_LIMIT = 200;
   const VIEW_ONLY = false;
-  const APP_VERSION = "20260612-v12";
+  const APP_VERSION = "20261212-v14";
   const FIXED_DRAWING_ORDER = ["f4", "f3", "f2", "f1", "b1", "f3-transfer", "overview-2d", "overview-3d"];
 
   const defaultDrawings = [
@@ -23,47 +20,6 @@
     { id: "overview-3d", title: "3D总览", image: "assets/floors/overview-3d.jpg" }
   ];
   let drawings = defaultDrawings.slice();
-
-  function initAccessGate() {
-    const gate = document.getElementById("accessGate");
-    const form = document.getElementById("accessForm");
-    const input = document.getElementById("accessCode");
-    const error = document.getElementById("accessError");
-    var granted = false;
-    try {
-      granted = localStorage.getItem(ACCESS_KEY) === "granted";
-    } catch (e) {}
-
-    if (granted) {
-      document.body.classList.remove("auth-locked");
-      if (gate) gate.hidden = true;
-      return true;
-    }
-
-    document.body.classList.add("auth-locked");
-    if (gate) gate.hidden = false;
-    if (input) window.setTimeout(function() { input.focus(); }, 0);
-    if (form && input) {
-      form.addEventListener("submit", function(event) {
-        event.preventDefault();
-        if (input.value.trim() !== ACCESS_PASSPHRASE) {
-          input.value = "";
-          if (error) error.textContent = "口令不正确";
-          input.focus();
-          return;
-        }
-        try {
-          localStorage.setItem(ACCESS_KEY, "granted");
-        } catch (e) {}
-        document.body.classList.remove("auth-locked");
-        if (gate) gate.hidden = true;
-        window.location.reload();
-      });
-    }
-    return false;
-  }
-
-  if (!initAccessGate()) return;
 
   const state = {
     currentDrawingId: defaultDrawings[0].id,
@@ -80,6 +36,7 @@
     activeGroupId: "",
     renderPrefix: "",
     renderPrefixes: new Set(),
+    mobilePlcBucket: "",
     bulkHighlightIds: new Set(),
     bulkHighlightLabelsVisible: true,
     selectedId: null,
@@ -89,25 +46,17 @@
     activePointers: new Map(),
     drag: null,
     draft: null,
-    autoNameEnabled: false,
-    autoNameSegments: [],
-    autoNameSeparators: [],
-    autoNamePrimaryIdx: -1,
     batchCodes: [],
     batchCodeIndex: 0,
     batchCodeActive: false,
     lastPointCodeSource: "",
-    duplicateReviewActive: false,
-    activeModule: "points",
-    docFolders: [],
-    docs: [],
-    activeFolderId: "",
-    selectedDocId: null
+    duplicateReviewActive: false
   };
   const deviceInfo = {
     loaded: false,
     loading: false,
     promise: null,
+    columns: [],
     items: {},
     count: 0
   };
@@ -172,40 +121,31 @@
     clearBatchCodeButton: document.getElementById("clearBatchCodeButton"),
     findDuplicatesButton: document.getElementById("findDuplicatesButton"),
     duplicateSummary: document.getElementById("duplicateSummary"),
-    duplicateList: document.getElementById("duplicateList"),
-    moduleTabs: document.querySelectorAll(".module-tab"),
-    pointModule: document.getElementById("pointModule"),
-    docsModule: document.getElementById("docsModule"),
-    folderNameInput: document.getElementById("folderNameInput"),
-    folderParentSelect: document.getElementById("folderParentSelect"),
-    addFolderButton: document.getElementById("addFolderButton"),
-    seedDocsButton: document.getElementById("seedDocsButton"),
-    docUploadInput: document.getElementById("docUploadInput"),
-    folderTree: document.getElementById("folderTree"),
-    docsCurrentFolder: document.getElementById("docsCurrentFolder"),
-    docsCount: document.getElementById("docsCount"),
-    docSearchInput: document.getElementById("docSearchInput"),
-    docList: document.getElementById("docList"),
-    docEmptyState: document.getElementById("docEmptyState"),
-    docReaderContent: document.getElementById("docReaderContent"),
-    docTitleInput: document.getElementById("docTitleInput"),
-    deleteDocButton: document.getElementById("deleteDocButton"),
-    docMeta: document.getElementById("docMeta"),
-    docBody: document.getElementById("docBody")
+    duplicateList: document.getElementById("duplicateList")
   };
 
-  var BACKUP_KEY = STORAGE_KEY + "-backup";
+  var LEGACY_BACKUP_KEY = STORAGE_KEY + "-backup";
   var drawingManifestSignature = "";
-  var trainingManifestSignature = "";
-  var AUTONAME_KEY = "baggage-autoname";
   var CURRENT_DRAWING_KEY = STORAGE_KEY + "-current-drawing";
   var MOBILE_UI_HIDDEN_KEY = STORAGE_KEY + "-mobile-ui-hidden";
   var SYNC_META_KEY = STORAGE_KEY + "-sync-meta";
   var SYNC_ENDPOINT = "/api/data";
-  var MAX_UNDO_STEPS = 50;
+  var MAX_UNDO_STEPS = 25;
   var customDrawingOrder = [];
   var drawingPointerDrag = null;
   var suppressDrawingClick = false;
+  var IS_MAC = /Mac/i.test(navigator.platform || "") || /Macintosh/i.test(navigator.userAgent || "");
+  var spacePanning = false;
+  var panMomentumRaf = 0;
+  var lastTouchTap = { time: 0, x: 0, y: 0 };
+  var trackpadPanUntil = 0;
+  var safariGesture = null;
+  function stopPanMomentum() {
+    if (panMomentumRaf) {
+      window.cancelAnimationFrame(panMomentumRaf);
+      panMomentumRaf = 0;
+    }
+  }
   var IS_NATIVE_APP = Boolean(
     window.Capacitor &&
     typeof window.Capacitor.isNativePlatform === "function" &&
@@ -262,69 +202,81 @@
     };
   }
 
-  function savePointsLocal() {
-    var json = JSON.stringify(getPointsPayload());
+  function openPointsDb() {
+    return new Promise(function(resolve, reject) {
+      if (!("indexedDB" in window)) {
+        reject(new Error("IndexedDB unavailable"));
+        return;
+      }
+      var req = indexedDB.open("baggage-points-db", 1);
+      req.onupgradeneeded = function(event) {
+        var db = event.target.result;
+        if (!db.objectStoreNames.contains("kv")) db.createObjectStore("kv");
+      };
+      req.onsuccess = function(event) { resolve(event.target.result); };
+      req.onerror = function() { reject(req.error || new Error("IndexedDB open failed")); };
+    });
+  }
+
+  async function idbReadPoints() {
     try {
-      localStorage.setItem(STORAGE_KEY, json);
-      localStorage.setItem(BACKUP_KEY, json);
+      var db = await openPointsDb();
+      return await new Promise(function(resolve) {
+        var tx = db.transaction("kv", "readonly");
+        var req = tx.objectStore("kv").get(STORAGE_KEY);
+        req.onsuccess = function() { resolve(req.result || null); };
+        req.onerror = function() { resolve(null); };
+      });
     } catch (error) {
-      setStatus("保存失败，请导出数据备份。");
-      console.error("Save failed:", error);
+      return null;
     }
-    writeBackupFile(json);
   }
 
-  function getDocsPayload() {
-    return {
-      version: 1,
-      folders: state.docFolders,
-      docs: state.docs,
-      activeFolderId: state.activeFolderId,
-      selectedDocId: state.selectedDocId
-    };
-  }
-
-  function saveDocsLocal() {
-    localStorage.setItem(DOCS_KEY, JSON.stringify(getDocsPayload()));
-  }
-
-  function getAutoNamePayload() {
-    return {
-      enabled: state.autoNameEnabled,
-      segments: state.autoNameSegments,
-      separators: state.autoNameSeparators,
-      primaryIdx: state.autoNamePrimaryIdx
-    };
-  }
-
-  function saveAutoNameLocal() {
+  async function idbWritePoints(payload) {
     try {
-      localStorage.setItem(AUTONAME_KEY, JSON.stringify(getAutoNamePayload()));
-    } catch (e) {}
+      var db = await openPointsDb();
+      return await new Promise(function(resolve) {
+        var tx = db.transaction("kv", "readwrite");
+        tx.objectStore("kv").put(payload, STORAGE_KEY);
+        tx.oncomplete = function() { resolve(true); };
+        tx.onerror = function() { resolve(false); };
+      });
+    } catch (error) {
+      return false;
+    }
+  }
+
+  function savePointsLocal() {
+    var payload = getPointsPayload();
+    saveCurrentDrawingLocal();
+    idbWritePoints(payload).then(function(ok) {
+      if (ok) {
+        try { localStorage.removeItem(LEGACY_BACKUP_KEY); } catch (e) {}
+        return;
+      }
+      try {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
+      } catch (error) {
+        setStatus("本地存储空间不足，请导出数据备份。");
+        console.error("Save failed:", error);
+      }
+    });
+    if (backupFileHandle) writeBackupFile(JSON.stringify(payload));
   }
 
   function getCombinedPayload() {
     return {
       version: 1,
-      points: getPointsPayload(),
-      docs: getDocsPayload()
+      points: getPointsPayload()
     };
   }
 
   function hasLocalData() {
-    return state.annotations.length > 0 || state.groups.length > 0 || state.docs.length > 0 || state.docFolders.length > 0;
+    return state.annotations.length > 0 || state.groups.length > 0;
   }
 
   function payloadHasData(payload) {
-    if (!payload || typeof payload !== "object") return false;
-    const points = payload.points || payload;
-    const docs = payload.docs || {};
-    return (
-      (Array.isArray(points.annotations) && points.annotations.length > 0) ||
-      (Array.isArray(points.groups) && points.groups.length > 0) ||
-      (Array.isArray(docs.docs) && docs.docs.length > 0) ||
-      (Array.isArray(docs.folders) && docs.folders.length > 0)
-    );
+    return payloadHasPointData(payload);
   }
 
   function hasPointData() {
@@ -405,57 +357,29 @@
     if (!remoteData || typeof remoteData !== "object") return;
     syncState.applyingRemote = true;
     try {
-      if (remoteData.points && typeof remoteData.points === "object") {
-        if (Array.isArray(remoteData.points.groups)) {
-          state.groups = remoteData.points.groups.map(toGroup).filter(Boolean);
-        }
-        if (remoteData.points.collapsedGroups && typeof remoteData.points.collapsedGroups === "object") {
-          state.collapsedGroups = remoteData.points.collapsedGroups;
-        }
-        if (remoteData.points.groupSortOrders && typeof remoteData.points.groupSortOrders === "object") {
-          state.groupSortOrders = remoteData.points.groupSortOrders;
-        }
-        if (Array.isArray(remoteData.points.annotations)) {
-          state.annotations = remoteData.points.annotations.map(toPointAnnotation).filter(Boolean);
-        }
+      var points = remoteData.points && typeof remoteData.points === "object" ? remoteData.points : remoteData;
+      if (Array.isArray(points.groups)) {
+        state.groups = points.groups.map(toGroup).filter(Boolean);
       }
-      if (remoteData.docs && typeof remoteData.docs === "object") {
-        state.docFolders = Array.isArray(remoteData.docs.folders)
-          ? remoteData.docs.folders.filter((folder) => folder.id && folder.name)
-          : [];
-        state.docs = Array.isArray(remoteData.docs.docs)
-          ? remoteData.docs.docs.filter((doc) => doc.id && doc.title)
-          : [];
-        state.activeFolderId = remoteData.docs.activeFolderId || "";
-        state.selectedDocId = remoteData.docs.selectedDocId || null;
+      if (points.collapsedGroups && typeof points.collapsedGroups === "object") {
+        state.collapsedGroups = points.collapsedGroups;
+      }
+      if (points.groupSortOrders && typeof points.groupSortOrders === "object") {
+        state.groupSortOrders = points.groupSortOrders;
+      }
+      if (Array.isArray(points.annotations)) {
+        state.annotations = points.annotations.map(toPointAnnotation).filter(Boolean);
       }
       applyDrawingOrder();
       syncAutoGroupsForAllDrawings();
       savePointsLocal();
-      saveDocsLocal();
     } finally {
       syncState.applyingRemote = false;
     }
     renderDrawingList();
-    renderDocsModule();
     switchDrawing(state.currentDrawingId);
     setTool(state.tool || "pan");
     updateBatchCodePanel();
-  }
-
-  async function loadStaticPointBackup() {
-    try {
-      var staticUrl = new URL("data-backup.json", document.baseURI).href;
-      var staticResp = await fetch(staticUrl);
-      if (!staticResp.ok) return false;
-      var staticData = await staticResp.json();
-      if (!payloadHasPointData(staticData)) return false;
-      applyRemoteData({ points: staticData });
-      return true;
-    } catch (error) {
-      console.warn("Static data load failed:", error.message);
-      return false;
-    }
   }
 
   async function loadStaticSyncData() {
@@ -673,10 +597,6 @@
     }
 
     if (!loaded) {
-      loaded = await loadStaticPointBackup() || loaded;
-    }
-
-    if (!loaded) {
       loaded = await loadStaticSyncData() || loaded;
     }
 
@@ -691,27 +611,27 @@
 
     if (!loaded && hasLocalData()) {}
   }
-  function loadData() {
-    var raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) {
-      raw = localStorage.getItem(BACKUP_KEY);
-      setStatus("已从本地备份恢复。");
-    }
-    if (!raw) return;
-
-    var parsed;
-    try {
-      parsed = JSON.parse(raw);
-    } catch (error) {
-      console.error("JSON parse failed, trying backup:", error);
-      raw = localStorage.getItem(BACKUP_KEY);
+  async function loadData() {
+    var parsed = await idbReadPoints();
+    if (!parsed) {
+      var raw = null;
+      try {
+        raw = localStorage.getItem(STORAGE_KEY) || localStorage.getItem(LEGACY_BACKUP_KEY);
+      } catch (e) {}
       if (!raw) return;
       try {
         parsed = JSON.parse(raw);
-        setStatus("主数据损坏，已从备份恢复。");
-      } catch (backupError) {
-        console.error("Backup also failed:", backupError);
-        setStatus("数据读取失败，请检查浏览器控制台。");
+        idbWritePoints(parsed).then(function(ok) {
+          if (ok) {
+            try {
+              localStorage.removeItem(STORAGE_KEY);
+              localStorage.removeItem(LEGACY_BACKUP_KEY);
+            } catch (e) {}
+          }
+        });
+      } catch (error) {
+        console.error("JSON parse failed:", error);
+        setStatus("本地数据读取失败。");
         return;
       }
     }
@@ -793,14 +713,6 @@
         image: item.image && item.image.includes("/")
           ? item.image
           : `assets/floors/${item.image}`,
-        nativeImage: item.image
-          ? `assets/floors/${item.image.replace(/\.[^.]+$/, ".png")}`
-          : "",
-        mobileImage: item.mobileImage
-          ? (item.mobileImage.includes("/") ? item.mobileImage : `assets/floors/mobile/${item.mobileImage}`)
-          : (item.image && item.image.includes("/")
-            ? item.image
-            : `assets/floors/mobile/${item.image}`),
         pdf: item.pdf || "",
         width: item.width,
         height: item.height
@@ -900,16 +812,6 @@
   function saveData() {
     savePointsLocal();
     scheduleSyncPush();
-    return;
-    var json = JSON.stringify(getPointsPayload());
-    try {
-      localStorage.setItem(STORAGE_KEY, json);
-      localStorage.setItem(BACKUP_KEY, json);
-    } catch (error) {
-      setStatus("保存失败，请导出数据备份。");
-      console.error("Save failed:", error);
-    }
-    writeBackupFile(json);
   }
 
   function setStatus(message) {
@@ -924,17 +826,23 @@
   }
 
   function clonePlain(value) {
-    return JSON.parse(JSON.stringify(value));
+    return typeof structuredClone === "function" ? structuredClone(value) : JSON.parse(JSON.stringify(value));
   }
 
-  function createUndoSnapshot(label) {
+  function createUndoSnapshot(label, options) {
+    var scopeAll = Boolean(options && options.scope === "all");
+    var drawingId = state.currentDrawingId;
+    var scopedAnnotations = scopeAll
+      ? clonePlain(state.annotations)
+      : clonePlain(state.annotations.filter(function(item) { return item.drawingId === drawingId; }));
     return {
       label: label || "操作",
-      currentDrawingId: state.currentDrawingId,
+      scope: scopeAll ? "all" : "drawing",
+      currentDrawingId: drawingId,
       groups: clonePlain(state.groups),
       collapsedGroups: clonePlain(state.collapsedGroups),
       groupSortOrders: clonePlain(state.groupSortOrders),
-      annotations: clonePlain(state.annotations),
+      annotations: scopedAnnotations,
       activeGroupId: state.activeGroupId,
       renderPrefix: state.renderPrefix,
       renderPrefixes: selectedRenderPrefixes(),
@@ -948,8 +856,8 @@
     };
   }
 
-  function recordUndoSnapshot(label) {
-    undoStack.push(createUndoSnapshot(label));
+  function recordUndoSnapshot(label, options) {
+    undoStack.push(createUndoSnapshot(label, options));
     if (undoStack.length > MAX_UNDO_STEPS) undoStack.shift();
   }
 
@@ -960,7 +868,13 @@
     state.groups = clonePlain(snapshot.groups || []);
     state.collapsedGroups = clonePlain(snapshot.collapsedGroups || {});
     state.groupSortOrders = clonePlain(snapshot.groupSortOrders || {});
-    state.annotations = clonePlain(snapshot.annotations || []);
+    if (snapshot.scope === "drawing") {
+      state.annotations = state.annotations
+        .filter(function(item) { return item.drawingId !== snapshot.currentDrawingId; })
+        .concat(clonePlain(snapshot.annotations || []));
+    } else {
+      state.annotations = clonePlain(snapshot.annotations || []);
+    }
     state.activeGroupId = snapshot.activeGroupId || "";
     setRenderPrefixes(snapshot.renderPrefixes || snapshot.renderPrefix || [], { render: false });
     state.selectedId = snapshot.selectedId || null;
@@ -976,8 +890,6 @@
     renderMinimapList();
     updateBatchCodePanel();
     updateEditor();
-    resetAutoNameInit();
-    initAutoNameFromExisting();
     const drawing = currentDrawing();
     if (drawing) {
       if (el.image.getAttribute("src") !== drawing.image) el.image.src = drawing.image;
@@ -1165,14 +1077,6 @@
     return changed;
   }
 
-  function docUid() {
-    return `doc-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
-  }
-
-  function folderUid() {
-    return `fld-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
-  }
-
   function renameGroup(groupId, newName) {
     var name = String(newName || "").trim();
     var group = state.groups.find(function(g) { return g.id === groupId; });
@@ -1302,6 +1206,7 @@
   function clearPlcFilter() {
     state.renderPrefixes = new Set();
     state.renderPrefix = "";
+    state.mobilePlcBucket = "";
     state.activeGroupId = "";
     state.selectedId = null;
     state.highlightedId = null;
@@ -1352,6 +1257,12 @@
     setStatus("正在查看 " + groupTitle(group.id) + " 在所有图层的点位数量。");
   }
 
+  function plcBucketKey(prefix) {
+    var text = String(prefix || "").trim();
+    if (/^\d{3,}$/.test(text)) return text.slice(0, 2);
+    return text.slice(0, 2).toUpperCase() || "其他";
+  }
+
   function renderMobilePlcList() {
     if (!el.mobilePlcList) return;
     el.mobilePlcList.innerHTML = "";
@@ -1371,46 +1282,114 @@
       return;
     }
 
-    var selectedPrefixes = selectedRenderPrefixes();
-    var chipRow = document.createElement("div");
-    chipRow.className = "mobile-plc-chip-row";
-
-    var allButton = document.createElement("button");
-    allButton.type = "button";
-    allButton.className = "mobile-plc-chip";
-    allButton.dataset.action = "clear-plc-filter";
-    allButton.classList.toggle("active", !hasRenderPrefixes());
-    allButton.textContent = "清除筛选";
-    chipRow.appendChild(allButton);
-
-    Array.from(byPrefix.entries()).sort(function(a, b) {
+    var sortedEntries = Array.from(byPrefix.entries()).sort(function(a, b) {
       return a[0].localeCompare(b[0], "zh-CN", { numeric: true });
-    }).forEach(function(entry) {
-      var prefix = entry[0];
-      var count = entry[1];
-      var group = state.groups.find(function(item) {
-        return item.isAuto && item.autoKey === prefix && groupVisibleInDrawing(item.id, state.currentDrawingId);
-      });
-      var responsibility = responsibilityForPrefix(prefix);
-      var button = document.createElement("button");
-      button.type = "button";
-      button.className = "mobile-plc-chip";
-      var teamClass = responsibilityClassName(responsibility);
-      if (teamClass) button.classList.add(teamClass);
-      button.classList.toggle("active", selectedPrefixes.indexOf(prefix) !== -1);
-      button.title = responsibility ? responsibility.team + (responsibility.location ? " / " + responsibility.location : "") : "";
-      button.innerHTML = "<strong>" + escapeHtml(groupDisplayName(group) || prefix) + "</strong><small>" +
-        count + (responsibility ? " " + escapeHtml(responsibility.team.replace("分队", "")) : "") + "</small>";
-      button.addEventListener("click", function(event) {
-        toggleRenderPrefix(prefix, event.ctrlKey || event.metaKey, { render: false });
-        state.activeGroupId = group ? group.id : "";
-        renderDrawingList();
-        renderOverlay();
-        renderMinimapList();
-      });
-      chipRow.appendChild(button);
     });
-    el.mobilePlcList.appendChild(chipRow);
+    var selectedPrefixes = selectedRenderPrefixes();
+
+    var buckets = new Map();
+    sortedEntries.forEach(function(entry) {
+      var key = plcBucketKey(entry[0]);
+      if (!buckets.has(key)) buckets.set(key, []);
+      buckets.get(key).push(entry);
+    });
+
+    var useTwoLevel = sortedEntries.length > 6 && buckets.size > 1;
+    if (useTwoLevel) {
+      if (state.mobilePlcBucket && !buckets.has(state.mobilePlcBucket)) {
+        state.mobilePlcBucket = "";
+      }
+      if (!state.mobilePlcBucket && selectedPrefixes.length) {
+        var selectedBucket = plcBucketKey(selectedPrefixes[0]);
+        if (buckets.has(selectedBucket)) state.mobilePlcBucket = selectedBucket;
+      }
+
+      var bucketRow = document.createElement("div");
+      bucketRow.className = "mobile-plc-bucket-row";
+
+      var clearBtn = document.createElement("button");
+      clearBtn.type = "button";
+      clearBtn.className = "mobile-plc-chip mobile-plc-bucket";
+      clearBtn.dataset.action = "clear-plc-filter";
+      clearBtn.classList.toggle("active", !hasRenderPrefixes() && !state.mobilePlcBucket);
+      clearBtn.textContent = "全部";
+      bucketRow.appendChild(clearBtn);
+
+      Array.from(buckets.entries()).sort(function(a, b) {
+        return a[0].localeCompare(b[0], "zh-CN", { numeric: true });
+      }).forEach(function(bucketEntry) {
+        var bucketKey = bucketEntry[0];
+        var items = bucketEntry[1];
+        var isOpen = state.mobilePlcBucket === bucketKey;
+        var hasSelectedInBucket = items.some(function(entry) {
+          return selectedPrefixes.indexOf(entry[0]) !== -1;
+        });
+        var btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "mobile-plc-chip mobile-plc-bucket";
+        btn.classList.toggle("active", isOpen);
+        btn.classList.toggle("has-selected", !isOpen && hasSelectedInBucket);
+        btn.innerHTML = "<strong>" + escapeHtml(bucketKey) + "</strong><small>" + items.length + "</small>";
+        btn.addEventListener("click", function() {
+          state.mobilePlcBucket = isOpen ? "" : bucketKey;
+          renderMobilePlcList();
+        });
+        bucketRow.appendChild(btn);
+      });
+      el.mobilePlcList.appendChild(bucketRow);
+    }
+
+    var visibleEntries = useTwoLevel
+      ? (state.mobilePlcBucket ? (buckets.get(state.mobilePlcBucket) || []) : [])
+      : sortedEntries;
+
+    if (visibleEntries.length > 0) {
+      var chipRow = document.createElement("div");
+      chipRow.className = "mobile-plc-chip-row";
+
+      if (!useTwoLevel) {
+        var allButton = document.createElement("button");
+        allButton.type = "button";
+        allButton.className = "mobile-plc-chip";
+        allButton.dataset.action = "clear-plc-filter";
+        allButton.classList.toggle("active", !hasRenderPrefixes());
+        allButton.textContent = "清除筛选";
+        chipRow.appendChild(allButton);
+      }
+
+      visibleEntries.forEach(function(entry) {
+        var prefix = entry[0];
+        var count = entry[1];
+        var group = state.groups.find(function(item) {
+          return item.isAuto && item.autoKey === prefix && groupVisibleInDrawing(item.id, state.currentDrawingId);
+        });
+        var responsibility = responsibilityForPrefix(prefix);
+        var isSelected = selectedPrefixes.indexOf(prefix) !== -1;
+        var button = document.createElement("button");
+        button.type = "button";
+        button.className = "mobile-plc-chip";
+        var teamClass = responsibilityClassName(responsibility);
+        if (teamClass) button.classList.add(teamClass);
+        button.classList.toggle("active", isSelected);
+        button.title = responsibility ? responsibility.team + (responsibility.location ? " / " + responsibility.location : "") : "";
+        button.innerHTML = "<strong>" + escapeHtml(groupDisplayName(group) || prefix) + "</strong><small>" +
+          count + (responsibility ? " " + escapeHtml(responsibility.team.replace("分队", "")) : "") + "</small>";
+        button.addEventListener("click", function(event) {
+          if (isSelected && !(event.ctrlKey || event.metaKey)) {
+            setRenderPrefixes([], { render: false });
+            state.activeGroupId = "";
+          } else {
+            toggleRenderPrefix(prefix, event.ctrlKey || event.metaKey, { render: false });
+            state.activeGroupId = group ? group.id : "";
+          }
+          renderDrawingList();
+          renderOverlay();
+          renderMinimapList();
+        });
+        chipRow.appendChild(button);
+      });
+      el.mobilePlcList.appendChild(chipRow);
+    }
 
     if (selectedPrefixes.length) {
       var selectedAnnotations = annotations.filter(function(annotation) {
@@ -1446,6 +1425,7 @@
   function selectRenderPrefixForAnnotation(annotation) {
     var prefix = renderPrefixForAnnotation(annotation);
     setRenderPrefix(prefix, { render: false });
+    if (prefix) state.mobilePlcBucket = plcBucketKey(prefix);
     var group = state.groups.find(function(item) {
       return item.isAuto && item.autoKey === prefix && groupVisibleInDrawing(item.id, state.currentDrawingId);
     });
@@ -1677,198 +1657,6 @@
     return Math.max(min, Math.min(max, value));
   }
 
-  // ---- Auto-name functions ----
-
-  function parseTemplateToSegments(template) {
-    var segs = [];
-    var seps = [];
-    var primary = -1;
-
-    // Find the # placeholder position
-    var hashPos = template.indexOf("#");
-    var bracePos = template.indexOf("{n");
-    var numPos = hashPos >= 0 ? hashPos : bracePos;
-    if (numPos < 0) {
-      // No placeholder, treat entire template as text
-      segs.push({ type: "text", value: template });
-      return { segments: segs, separators: seps, primaryIdx: -1 };
-    }
-
-    var prefix = template.slice(0, numPos);
-    var suffix = template.slice(numPos + (hashPos >= 0 ? 1 : template.indexOf("}", numPos) - numPos + 1));
-
-    // Parse number settings from {n:step:carry:reset}
-    var numSeg = { type: "number", value: 1, step: 1, carryAt: null, carryTarget: -1, carryAmount: 1, resetTo: 0 };
-    if (bracePos >= 0) {
-      var end = template.indexOf("}", bracePos);
-      var inner = template.slice(bracePos + 2, end >= 0 ? end : template.length);
-      var nums = inner.split(":");
-      numSeg.step = parseInt(nums[0], 10) || 1;
-      if (nums.length > 1 && nums[1]) numSeg.carryAt = parseInt(nums[1], 10);
-      if (nums.length > 2 && nums[2]) numSeg.resetTo = parseInt(nums[2], 10);
-    }
-
-    // Detect separator from prefix/suffix boundaries
-    var sep = ".";
-    if (prefix.length > 0) {
-      var lastChar = prefix.charAt(prefix.length - 1);
-      if (lastChar === "." || lastChar === "-" || lastChar === "_" || lastChar === " ") {
-        sep = lastChar;
-        prefix = prefix.slice(0, -1);
-      } else {
-        sep = ""; // No separator, e.g., "E#" or "#鍙峰嵏杞界嚎"
-      }
-    } else if (suffix.length > 0) {
-      var firstChar = suffix.charAt(0);
-      if (firstChar === "." || firstChar === "-" || firstChar === "_" || firstChar === " ") {
-        sep = firstChar;
-        suffix = suffix.slice(1);
-      } else {
-        sep = "";
-      }
-    }
-
-    // Split prefix by separator to create text segments
-    if (prefix.length > 0) {
-      var prefixParts = sep ? prefix.split(sep) : [prefix];
-      for (var i = 0; i < prefixParts.length; i++) {
-        if (prefixParts[i] !== "") {
-          segs.push({ type: "text", value: prefixParts[i] });
-          seps.push(sep);
-        }
-      }
-    }
-
-    // Add number segment
-    segs.push(numSeg);
-    primary = segs.length - 1;
-
-    // Add suffix as text segment
-    if (suffix.length > 0) {
-      if (segs.length > 0) seps.push(sep);
-      segs.push({ type: "text", value: suffix });
-    }
-
-    // Trim trailing empty separator
-    if (seps.length >= segs.length) seps.pop();
-
-    return { segments: segs, separators: seps, primaryIdx: primary };
-  }
-
-  function segmentsToTemplate(segments, separators) {
-    var parts = [];
-    for (var i = 0; i < segments.length; i++) {
-      var seg = segments[i];
-      if (seg.type === "text") {
-        parts.push(seg.value);
-      } else {
-        if (seg.step === 1 && !seg.carryAt) {
-          parts.push("#");
-        } else {
-          var n = "{n:" + (seg.step || 1);
-          n += ":" + (seg.carryAt != null ? seg.carryAt : "");
-          n += ":" + (seg.resetTo != null ? seg.resetTo : "");
-          n += "}";
-          parts.push(n);
-        }
-      }
-      if (i < separators.length) parts.push(separators[i] || "");
-    }
-    return parts.join("");
-  }
-
-  function buildAutoName(segments, separators) {
-    var parts = [];
-    for (var i = 0; i < segments.length; i++) {
-      parts.push(segments[i].type === "text" ? segments[i].value : String(segments[i].value));
-      if (i < separators.length) parts.push(separators[i] || "");
-    }
-    return parts.join("");
-  }
-
-  function getNumberSegIndices(segments) {
-    var nums = [];
-    for (var i = 0; i < segments.length; i++) {
-      if (segments[i].type === "number") nums.push(i);
-    }
-    return nums;
-  }
-
-  function autoNameIncrement(segments, separators, primaryIdx) {
-    var numSegs = getNumberSegIndices(segments);
-    if (numSegs.length === 0) return;
-
-    var primaryPos = -1;
-    for (var j = 0; j < numSegs.length; j++) {
-      if (numSegs[j] === primaryIdx) { primaryPos = j; break; }
-    }
-    if (primaryPos < 0) {
-      primaryIdx = numSegs[numSegs.length - 1];
-      primaryPos = numSegs.length - 1;
-    }
-
-    function processCarry(posInNums) {
-      if (posInNums < 0) return;
-      var segIdx = numSegs[posInNums];
-      var seg = segments[segIdx];
-      seg.value += seg.step;
-      if (seg.carryAt !== null && seg.carryAt > 0 && seg.value > seg.carryAt) {
-        seg.value = seg.resetTo || 0;
-        var targetPos;
-        if (seg.carryTarget === -1 || seg.carryTarget == null) {
-          targetPos = posInNums - 1;
-        } else {
-          for (var k = 0; k < numSegs.length; k++) {
-            if (numSegs[k] === seg.carryTarget) { targetPos = k; break; }
-          }
-        }
-        if (targetPos !== undefined && targetPos >= 0 && targetPos < numSegs.length) {
-          var targetSeg = segments[numSegs[targetPos]];
-          targetSeg.value += (seg.carryAmount || 1);
-          if (targetSeg.carryAt !== null && targetSeg.carryAt > 0 && targetSeg.value > targetSeg.carryAt) {
-            processCarry(targetPos);
-          }
-        }
-      }
-    }
-
-    processCarry(primaryPos);
-  }
-
-  function initAutoNameFromExisting() {
-    return;
-  }
-
-  function generateAutoName() {
-    if (!state.autoNameEnabled) return "";
-    var segs = state.autoNameSegments;
-    var seps = state.autoNameSeparators;
-    var prim = state.autoNamePrimaryIdx;
-    if (segs.length === 0) return "";
-
-    // Build name first (current value), then increment for next time
-    var name = buildAutoName(segs, seps);
-    autoNameIncrement(segs, seps, prim);
-    saveAutoNameSettings();
-
-    if (!el.autoNameAdvanced.hidden) renderAutoNameAdvanced();
-    el.autoNameTemplate.value = segmentsToTemplate(segs, seps);
-    updateAutoNamePreview();
-
-    return name;
-  }
-
-  function previewNextName() {
-    if (!state.autoNameEnabled) return "";
-    var segs = state.autoNameSegments;
-    var seps = state.autoNameSeparators;
-    var prim = state.autoNamePrimaryIdx;
-    if (segs.length === 0) return "";
-
-    // Preview shows current value (what next click will generate)
-    return buildAutoName(segs, seps);
-  }
-
   function parseBatchCodes(text) {
     return String(text || "")
       .split(/[\n\r\t,，；;]+/)
@@ -1925,7 +1713,17 @@
 
   function deviceInfoForAnnotation(annotation) {
     if (!annotation || !deviceInfo.loaded) return null;
-    return deviceInfo.items[normalizeDeviceCode(annotation.code)] || null;
+    var code = normalizeDeviceCode(annotation.code);
+    var entry = deviceInfo.items[code];
+    if (!entry) return null;
+    if (Array.isArray(entry)) {
+      var fields = [];
+      for (var i = 0; i < entry.length && i < deviceInfo.columns.length; i++) {
+        if (entry[i]) fields.push({ label: deviceInfo.columns[i], value: entry[i] });
+      }
+      return { code: code, fields: fields };
+    }
+    return entry;
   }
 
   async function loadDeviceInfo() {
@@ -1937,6 +1735,7 @@
       var response = await fetch(DEVICE_INFO_URL);
       if (!response.ok) return false;
       var payload = await response.json();
+      deviceInfo.columns = Array.isArray(payload && payload.columns) ? payload.columns : [];
       deviceInfo.items = payload && payload.items && typeof payload.items === "object" ? payload.items : {};
       deviceInfo.count = Number(payload && payload.count) || Object.keys(deviceInfo.items).length;
       deviceInfo.loaded = true;
@@ -2126,7 +1925,7 @@
       return annotation.id;
     }));
     if (!removeIds.size) return;
-    recordUndoSnapshot("保留一个重复点位");
+    recordUndoSnapshot("保留一个重复点位", { scope: "all" });
     state.annotations = state.annotations.filter(function(annotation) {
       return !removeIds.has(annotation.id);
     });
@@ -2516,342 +2315,6 @@
     return code;
   }
 
-  function initSegmentsFromExisting(segments, separators, primaryIdx) {
-    // Use template pattern (with # placeholders) to extract prefix, not current values
-    var template = segmentsToTemplate(segments, separators);
-    var prefix = template;
-    var lastHash = template.lastIndexOf("#");
-    var lastBrace = template.lastIndexOf("{n");
-    var numStart = Math.max(lastHash, lastBrace);
-    if (numStart >= 0) prefix = template.slice(0, numStart);
-
-    var numSegs = getNumberSegIndices(segments);
-    if (numSegs.length === 0 || !prefix) return;
-
-    // Simple case: one number segment only
-    if (numSegs.length === 1) {
-      var numIdx = numSegs[0];
-      var maxNum = -1;
-
-      if (numIdx === segments.length - 1) {
-        // Number at end: match prefix (e.g., "3103.21.#")
-        for (var i = 0; i < state.annotations.length; i++) {
-          var code = state.annotations[i].code || "";
-          if (prefix && code.indexOf(prefix) === 0) {
-            var suffix = code.slice(prefix.length);
-            var num = parseInt(suffix, 10);
-            if (!isNaN(num) && num > maxNum) maxNum = num;
-          }
-        }
-      } else if (numIdx === 0 && segments.length > 1) {
-        // Number at beginning: match suffix (e.g., "#鍙峰嵏杞界嚎")
-        var textSuffix = buildAutoName(segments.slice(1), separators.slice(1));
-        for (var j = 0; j < state.annotations.length; j++) {
-          var code2 = state.annotations[j].code || "";
-          if (textSuffix && code2.slice(-textSuffix.length) === textSuffix) {
-            var numStr = code2.slice(0, -textSuffix.length);
-            var num2 = parseInt(numStr, 10);
-            if (!isNaN(num2) && num2 > maxNum) maxNum = num2;
-          }
-        }
-      }
-
-      if (maxNum >= 0) {
-        segments[numIdx].value = maxNum + 1;
-      } else {
-        segments[numIdx].value = 1;
-      }
-      for (var k = 0; k < numSegs.length; k++) segments[numSegs[k]]._initDone = true;
-      return;
-    }
-
-    // Complex case: multiple number segments
-    var maxVals = {};
-    for (var j = 0; j < numSegs.length; j++) maxVals[numSegs[j]] = -1;
-
-    for (var m = 0; m < state.annotations.length; m++) {
-      var annCode = state.annotations[m].code || "";
-      if (prefix && annCode.indexOf(prefix) !== 0) continue;
-      var codePos = prefix.length;
-      for (var n = 0; n < numSegs.length; n++) {
-        var segIdx = numSegs[n];
-        if (n < numSegs.length - 1 && segIdx < separators.length) {
-          var sep = separators[segIdx] || ".";
-          var sepPos = annCode.indexOf(sep, codePos);
-          if (sep && sepPos >= 0) {
-            var numStr = annCode.slice(codePos, sepPos);
-            var val = parseInt(numStr, 10);
-            if (!isNaN(val) && val > maxVals[segIdx]) maxVals[segIdx] = val;
-            codePos = sepPos + sep.length;
-          }
-        } else {
-          var rest = annCode.slice(codePos);
-          var val2 = parseInt(rest, 10);
-          if (!isNaN(val2) && val2 > maxVals[segIdx]) maxVals[segIdx] = val2;
-        }
-      }
-    }
-
-    for (var p = 0; p < numSegs.length; p++) {
-      var idx = numSegs[p];
-      if (maxVals[idx] >= 0) {
-        segments[idx].value = maxVals[idx] + 1;
-      } else {
-        segments[idx].value = 1;
-      }
-      segments[idx]._initDone = true;
-    }
-  }
-
-  function resetAutoNameInit() {
-    for (var i = 0; i < state.autoNameSegments.length; i++) {
-      if (state.autoNameSegments[i].type === "number") {
-        state.autoNameSegments[i]._initDone = false;
-      }
-    }
-  }
-
-  function saveAutoNameSettings() {
-    return;
-  }
-
-  function loadAutoNameSettings() {
-    return;
-  }
-
-  function renderAutoNameAdvanced() {
-    var container = el.autoNameAdvanced;
-    if (!container) return;
-    container.innerHTML = "";
-    container.className = "auto-name-advanced";
-
-    // Preview bar
-    var previewBar = document.createElement("div");
-    previewBar.style.cssText = "padding:6px 10px;margin-bottom:8px;border-radius:6px;background:#e8f5f3;font-size:13px;text-align:center;";
-    previewBar.innerHTML = '<span style="color:var(--muted);">下一次点击将生成：</span> <strong style="font-family:monospace;font-size:15px;color:var(--accent);">' + previewNextName() + '</strong>';
-    container.appendChild(previewBar);
-
-    var segs = state.autoNameSegments;
-    var seps = state.autoNameSeparators;
-    var prim = state.autoNamePrimaryIdx;
-    var numSegs = getNumberSegIndices(segs);
-
-    var row = document.createElement("div");
-    row.className = "auto-name-segments";
-
-    function makeBlock(i, seg) {
-      var block = document.createElement("div");
-      block.className = "auto-name-seg";
-      if (seg.type === "number") { block.classList.add("num"); if (i === prim) block.classList.add("primary"); }
-
-      var badge = document.createElement("div");
-      badge.className = "auto-name-seg-badge" + (seg.type === "text" ? " text-badge" : "");
-      badge.textContent = seg.type === "text" ? "文本" : (i === prim ? "递增" : "数字");
-      block.appendChild(badge);
-
-      var valInput = document.createElement("input");
-      valInput.className = "auto-name-seg-val";
-      valInput.value = seg.value;
-      valInput.addEventListener("input", (function(idx) {
-        return function() {
-          var v = this.value;
-          if (segs[idx].type === "number") { v = parseInt(v, 10); if (!isNaN(v)) { segs[idx].value = v; segs[idx]._initDone = true; } }
-          else { segs[idx].value = v; }
-          updateAutoNamePreview();
-          clearTimeout(valInput._saveTimer);
-          valInput._saveTimer = setTimeout(function() { saveAutoNameSettings(); }, 400);
-        };
-      })(i));
-      valInput.addEventListener("change", (function(idx) {
-        return function() {
-          var v = this.value;
-          if (segs[idx].type === "number") { v = parseInt(v, 10); if (!isNaN(v)) { segs[idx].value = v; segs[idx]._initDone = true; } this.value = segs[idx].value; }
-          else { segs[idx].value = v; }
-          syncTemplateFromSegments(); saveAutoNameSettings();
-          updateAutoNamePreview();
-        };
-      })(i));
-      block.appendChild(valInput);
-
-      var typeRow = document.createElement("div");
-      typeRow.className = "auto-name-seg-type";
-      var tBtn = document.createElement("button"); tBtn.textContent = "T"; tBtn.title = "文本";
-      tBtn.classList.toggle("active", seg.type === "text");
-      tBtn.addEventListener("click", (function(idx) { return function() {
-        if (segs[idx].type === "text") return;
-        segs[idx] = { type: "text", value: String(segs[idx].value) };
-        fixPrimary(); syncTemplateFromSegments(); saveAutoNameSettings(); renderAutoNameAdvanced();
-      }; })(i));
-      var nBtn = document.createElement("button"); nBtn.textContent = "N"; nBtn.title = "数字";
-      nBtn.classList.toggle("active", seg.type === "number");
-      nBtn.addEventListener("click", (function(idx) { return function() {
-        if (segs[idx].type === "number") return;
-        var parsed = parseInt(segs[idx].value, 10);
-        segs[idx] = { type: "number", value: isNaN(parsed) ? 0 : parsed, step: 1, carryAt: null, carryTarget: -1, carryAmount: 1, resetTo: 0 };
-        if (state.autoNamePrimaryIdx < 0) state.autoNamePrimaryIdx = idx;
-        fixPrimary(); syncTemplateFromSegments(); saveAutoNameSettings(); renderAutoNameAdvanced();
-      }; })(i));
-      typeRow.appendChild(tBtn); typeRow.appendChild(nBtn);
-      block.appendChild(typeRow);
-
-      if (seg.type === "number") {
-        var setDiv = document.createElement("div"); setDiv.className = "auto-name-seg-settings";
-        function addSet(label, key, min) {
-          var lbl = document.createElement("label"); lbl.textContent = label;
-          var inp = document.createElement("input"); inp.type = "number"; if (min != null) inp.min = String(min);
-          inp.value = seg[key] != null ? seg[key] : "";
-          inp.addEventListener("change", (function(idx, k) { return function() {
-            var v = parseInt(this.value, 10); segs[idx][k] = isNaN(v) ? null : v;
-            syncTemplateFromSegments(); saveAutoNameSettings();
-            updateAutoNamePreview();
-          }; })(i, key));
-          lbl.appendChild(inp); setDiv.appendChild(lbl);
-        }
-        addSet("姝ラ暱", "step", 1);
-
-        // repaired invalid text literal
-        (function() {
-          var lbl = document.createElement("label"); lbl.style.whiteSpace = "nowrap";
-          lbl.appendChild(document.createTextNode(""));
-          var inpAt = document.createElement("input"); inpAt.type = "number"; inpAt.min = "0";
-          inpAt.value = seg.carryAt != null ? seg.carryAt : "";
-          inpAt.style.width = "38px";
-          inpAt.addEventListener("change", (function(idx) { return function() {
-            var v = parseInt(this.value, 10); segs[idx].carryAt = isNaN(v) ? null : v;
-            syncTemplateFromSegments(); saveAutoNameSettings(); updateAutoNamePreview();
-          }; })(i));
-          lbl.appendChild(inpAt);
-          lbl.appendChild(document.createTextNode(""));
-          var inpAmt = document.createElement("input"); inpAmt.type = "number"; inpAmt.min = "1";
-          inpAmt.value = seg.carryAmount || 1;
-          inpAmt.style.width = "38px";
-          inpAmt.addEventListener("change", (function(idx) { return function() {
-            var v = parseInt(this.value, 10); segs[idx].carryAmount = isNaN(v) || v < 1 ? 1 : v;
-            syncTemplateFromSegments(); saveAutoNameSettings(); updateAutoNamePreview();
-          }; })(i));
-          lbl.appendChild(inpAmt);
-          lbl.appendChild(document.createTextNode(""));
-          setDiv.appendChild(lbl);
-        })();
-
-        // Combined row: initial value + primary increment
-        (function() {
-          var lbl = document.createElement("label"); lbl.style.whiteSpace = "nowrap";
-          lbl.appendChild(document.createTextNode(""));
-          var inpReset = document.createElement("input"); inpReset.type = "number"; inpReset.min = "0";
-          inpReset.value = seg.resetTo != null ? seg.resetTo : 0;
-          inpReset.style.width = "38px";
-          inpReset.addEventListener("change", (function(idx) { return function() {
-            var v = parseInt(this.value, 10); segs[idx].resetTo = isNaN(v) ? 0 : v;
-            syncTemplateFromSegments(); saveAutoNameSettings(); updateAutoNamePreview();
-          }; })(i));
-          lbl.appendChild(inpReset);
-          var primCheck = document.createElement("input"); primCheck.type = "checkbox";
-          primCheck.checked = (i === prim); primCheck.style.marginLeft = "6px";
-          primCheck.addEventListener("change", (function(idx) { return function() {
-            if (this.checked) state.autoNamePrimaryIdx = idx;
-            syncTemplateFromSegments(); saveAutoNameSettings(); renderAutoNameAdvanced();
-            updateAutoNamePreview();
-          }; })(i));
-          lbl.appendChild(primCheck);
-          lbl.appendChild(document.createTextNode(""));
-          setDiv.appendChild(lbl);
-        })();
-
-        block.appendChild(setDiv);
-      }
-
-      var delBtn = document.createElement("button"); delBtn.className = "auto-name-seg-del"; delBtn.textContent = "x";
-      delBtn.addEventListener("click", (function(idx) { return function() {
-        if (segs.length <= 1) return;
-        segs.splice(idx, 1);
-        if (idx < seps.length) seps.splice(idx, 1); else seps.pop();
-        fixPrimary(); syncTemplateFromSegments(); saveAutoNameSettings(); renderAutoNameAdvanced();
-      }; })(i));
-      block.appendChild(delBtn);
-      return block;
-    }
-
-    function fixPrimary() {
-      var nums = getNumberSegIndices(segs);
-      if (nums.length === 0) { state.autoNamePrimaryIdx = -1; return; }
-      var found = false;
-      for (var j = 0; j < nums.length; j++) { if (nums[j] === state.autoNamePrimaryIdx) { found = true; break; } }
-      if (!found) state.autoNamePrimaryIdx = nums[nums.length - 1];
-    }
-
-    for (var i = 0; i < segs.length; i++) {
-      row.appendChild(makeBlock(i, segs[i]));
-      if (i < segs.length - 1) {
-        var sepWrap = document.createElement("div"); sepWrap.className = "auto-name-sep";
-        var sepInput = document.createElement("input"); sepInput.value = seps[i] || ""; sepInput.placeholder = "分隔";
-        sepInput.addEventListener("change", (function(idx) { return function() {
-          seps[idx] = this.value; syncTemplateFromSegments(); saveAutoNameSettings();
-        }; })(i));
-        sepWrap.appendChild(sepInput); row.appendChild(sepWrap);
-      }
-    }
-    container.appendChild(row);
-
-    var addBtn = "";
-    addBtn.addEventListener("click", function() {
-      segs.push({ type: "text", value: "new" }); seps.push(".");
-      fixPrimary(); syncTemplateFromSegments(); saveAutoNameSettings(); renderAutoNameAdvanced();
-    });
-    container.appendChild(addBtn);
-  }
-
-  function updateAutoNamePreview() {
-    // Update advanced editor bar
-    var bar = el.autoNameAdvanced.querySelector("div");
-    if (bar) {
-      var next = previewNextName();
-      bar.innerHTML = "";
-    }
-
-    // Update 5-name preview below template input
-    if (!el.autoNamePreview || !state.autoNameEnabled) return;
-    var segs = state.autoNameSegments;
-    var seps = state.autoNameSeparators;
-    var prim = state.autoNamePrimaryIdx;
-    if (segs.length === 0) { el.autoNamePreview.innerHTML = ""; return; }
-
-    // Clone and produce next 5 names
-    var cloned = [];
-    for (var i = 0; i < segs.length; i++) {
-      cloned.push(Object.assign({}, segs[i]));
-    }
-    var clonedSeps = seps.slice();
-
-    var names = [];
-    for (var n = 0; n < 5; n++) {
-      names.push(buildAutoName(cloned, clonedSeps));
-      autoNameIncrement(cloned, clonedSeps, prim);
-    }
-
-    el.autoNamePreview.innerHTML = '<span style="color:var(--muted);">即将生成：</span> ' +
-      names.map(function(n) { return '<code>' + n + '</code>'; }).join(' &rarr; ');
-  }
-
-  function syncTemplateFromSegments() {
-    el.autoNameTemplate.value = segmentsToTemplate(state.autoNameSegments, state.autoNameSeparators);
-    updateAutoNamePreview();
-  }
-
-  function applyTemplateChange() {
-    var template = el.autoNameTemplate.value.trim();
-    if (!template) return;
-    var parsed = parseTemplateToSegments(template);
-    state.autoNameSegments = parsed.segments;
-    state.autoNameSeparators = parsed.separators;
-    state.autoNamePrimaryIdx = parsed.primaryIdx;
-    resetAutoNameInit();
-    initAutoNameFromExisting();
-    saveAutoNameSettings();
-    updateAutoNamePreview();
-    if (!el.autoNameAdvanced.hidden) renderAutoNameAdvanced();
-  }
-
   function toPointAnnotation(annotation) {
     if (!annotation || !annotation.id || !annotation.drawingId || !Array.isArray(annotation.points)) {
       return null;
@@ -2963,13 +2426,40 @@
     return window.matchMedia("(max-width: 900px)").matches;
   }
 
-  function applyTransform(options = {}) {
+  function applyTransform() {
     const { x, y, scale } = state.transform;
     el.stage.style.transform = `translate(${x}px, ${y}px) scale(${scale})`;
-    if (options.renderMinimap !== false) renderMinimap();
+  }
+
+  function updateOverlayScale() {
+    const scale = state.transform.scale || 1;
+    const invSqrt = 1 / Math.sqrt(scale);
+    const invScale = 1 / scale;
+    const shapes = el.overlay.querySelectorAll(".annotation-shape");
+    for (let i = 0; i < shapes.length; i++) {
+      const shape = shapes[i];
+      shape.setAttribute("r", (shape.classList.contains("compact-focus") ? 7 : 3.5) * invSqrt);
+    }
+    const rings = el.overlay.querySelectorAll(".annotation-focus-ring");
+    for (let i = 0; i < rings.length; i++) {
+      rings[i].setAttribute("r", 18 * invSqrt);
+    }
+    const labels = el.overlay.querySelectorAll(".annotation-label.compact-focus");
+    for (let i = 0; i < labels.length; i++) {
+      const label = labels[i];
+      const cx = Number(label.dataset.cx);
+      const cy = Number(label.dataset.cy);
+      if (Number.isFinite(cx) && Number.isFinite(cy)) {
+        label.setAttribute("x", cx + 14 * invScale);
+        label.setAttribute("y", cy - 14 * invScale);
+      }
+      label.style.fontSize = `${18 * invScale}px`;
+      label.style.strokeWidth = `${5 * invScale}px`;
+    }
   }
 
   function fitToViewport() {
+    stopPanMomentum();
     const rect = el.viewport.getBoundingClientRect();
     const scale = Math.min(
       rect.width / state.imageSize.width,
@@ -3017,9 +2507,12 @@
         : "设备清单已轮询完成。";
       return;
     }
+    var undoKey = IS_MAC ? "Cmd+Z" : "Ctrl+Z";
     el.modeHint.textContent = {
-      pan: "拖动画布浏览，滚轮缩放。点击点位可定位，F适配。",
-      point: "点击画布添加点标注。Esc取消选择，Delete删除选中。"
+      pan: IS_MAC
+        ? "拖动画布浏览，双指平移/捏合缩放。点击点位可定位，F适配。"
+        : "拖动画布或中键平移，滚轮缩放。点击点位可定位，F适配。",
+      point: "点击画布添加点标注；按住Space/中键拖动画布，右键切回浏览，" + undoKey + "撤回。"
     }[state.tool];
   }
 
@@ -3173,9 +2666,7 @@
     }
     const drawing = currentDrawing();
     if (!drawing) return;
-    var imageSrc = IS_NATIVE_APP && drawing.nativeImage
-      ? drawing.nativeImage
-      : drawing.image;
+    var imageSrc = drawing.image + (drawing.image.indexOf("?") === -1 ? "?v=4800" : "");
     var prevSrc = el.image.getAttribute("src") || "";
     var srcChanged = prevSrc !== imageSrc;
     if (srcChanged) {
@@ -3200,17 +2691,18 @@
     el.image.src = imageSrc;
     el.minimapImage.src = imageSrc;
     // Fallback: poll image.complete in case load event doesn't fire (mobile Safari)
+    clearInterval(el.image._pollTimer);
     if (srcChanged) {
       var pollCount = 0;
-      var pollTimer = setInterval(function() {
+      el.image._pollTimer = setInterval(function() {
         pollCount++;
         if (el.image.complete && el.image.naturalWidth > 0) {
-          clearInterval(pollTimer);
+          clearInterval(el.image._pollTimer);
           if (el.viewport.classList.contains("loading")) {
             el.image.dispatchEvent(new Event("load"));
           }
         } else if (pollCount > 60) {
-          clearInterval(pollTimer);
+          clearInterval(el.image._pollTimer);
         }
       }, 500);
     }
@@ -3275,92 +2767,6 @@
     }
 
     el.minimap.classList.toggle("empty", annotations.length === 0);
-    el.minimapOverlay.innerHTML = "";
-    if (options.renderList !== false) renderMinimapList();
-    return;
-
-    const bodyRect = el.minimapBody.getBoundingClientRect();
-    if (!bodyRect.width || !bodyRect.height) {
-      if (options.renderList !== false) renderMinimapList();
-      return;
-    }
-
-    const layout = minimapLayout(bodyRect);
-    el.minimapImage.style.display = "none";
-    el.minimapOverlay.setAttribute("width", bodyRect.width);
-    el.minimapOverlay.setAttribute("height", bodyRect.height);
-    el.minimapOverlay.setAttribute("viewBox", `0 0 ${bodyRect.width} ${bodyRect.height}`);
-    el.minimapOverlay.innerHTML = "";
-
-    if (!layout) {
-      if (options.renderList !== false) renderMinimapList();
-      return;
-    }
-
-    const boundsRect = document.createElementNS(SVG_NS, "rect");
-    boundsRect.setAttribute("x", layout.offsetX);
-    boundsRect.setAttribute("y", layout.offsetY);
-    boundsRect.setAttribute("width", (layout.bounds.maxX - layout.bounds.minX) * layout.scale);
-    boundsRect.setAttribute("height", (layout.bounds.maxY - layout.bounds.minY) * layout.scale);
-    boundsRect.setAttribute("fill", "#ffffff");
-    boundsRect.setAttribute("stroke", "rgba(101, 115, 129, 0.45)");
-    boundsRect.setAttribute("stroke-width", "1");
-    el.minimapOverlay.appendChild(boundsRect);
-
-    for (const annotation of currentAnnotations()) {
-      const center = mapPointToMinimap(annotationCenter(annotation), layout);
-      const shape = document.createElementNS(SVG_NS, "circle");
-      const isActive = annotation.id === state.selectedId || annotation.id === state.highlightedId;
-
-      shape.setAttribute("cx", center.x);
-      shape.setAttribute("cy", center.y);
-      shape.setAttribute("r", isActive ? "4" : "3");
-      shape.setAttribute("fill", isActive ? "#f59e0b" : "#0f766e");
-      shape.setAttribute("stroke", "#ffffff");
-      shape.setAttribute("stroke-width", isActive ? "1.5" : "1");
-      shape.setAttribute("vector-effect", "non-scaling-stroke");
-      shape.style.cursor = "pointer";
-      shape.addEventListener("click", (event) => {
-        event.stopPropagation();
-        focusAnnotationFromOverview(annotation.id);
-      });
-      el.minimapOverlay.appendChild(shape);
-
-      const label = document.createElementNS(SVG_NS, "text");
-      label.setAttribute("x", center.x + 5);
-      label.setAttribute("y", center.y - 5);
-      label.setAttribute("fill", isActive ? "#92400e" : "#0b3835");
-      label.setAttribute("paint-order", "stroke");
-      label.setAttribute("stroke", "#fff");
-      label.setAttribute("stroke-width", "3");
-      label.setAttribute("font-size", "11");
-      label.setAttribute("font-weight", "700");
-      label.style.cursor = "pointer";
-      label.textContent = annotationTitle(annotation);
-      label.addEventListener("click", (event) => {
-        event.stopPropagation();
-        focusAnnotationFromOverview(annotation.id);
-      });
-      el.minimapOverlay.appendChild(label);
-    }
-
-    const viewportRect = el.viewport.getBoundingClientRect();
-    const imageLeft = clamp(-state.transform.x / state.transform.scale, layout.bounds.minX, layout.bounds.maxX);
-    const imageTop = clamp(-state.transform.y / state.transform.scale, layout.bounds.minY, layout.bounds.maxY);
-    const imageRight = clamp((viewportRect.width - state.transform.x) / state.transform.scale, layout.bounds.minX, layout.bounds.maxX);
-    const imageBottom = clamp((viewportRect.height - state.transform.y) / state.transform.scale, layout.bounds.minY, layout.bounds.maxY);
-    const topLeft = mapPointToMinimap({ x: imageLeft, y: imageTop }, layout);
-    const bottomRight = mapPointToMinimap({ x: imageRight, y: imageBottom }, layout);
-
-    const rect = document.createElementNS(SVG_NS, "rect");
-    rect.setAttribute("x", topLeft.x);
-    rect.setAttribute("y", topLeft.y);
-    rect.setAttribute("width", Math.max(8, bottomRight.x - topLeft.x));
-    rect.setAttribute("height", Math.max(8, bottomRight.y - topLeft.y));
-    rect.setAttribute("fill", "rgba(245, 158, 11, 0.18)");
-    rect.setAttribute("stroke", "#f59e0b");
-    rect.setAttribute("stroke-width", "2");
-    el.minimapOverlay.appendChild(rect);
     if (options.renderList !== false) renderMinimapList();
   }
 
@@ -3943,6 +3349,8 @@
       const label = document.createElementNS(SVG_NS, "text");
       label.classList.add("annotation-label");
       label.classList.toggle("compact-focus", isCompactFocus);
+      label.dataset.cx = String(center.x);
+      label.dataset.cy = String(center.y);
       label.setAttribute("x", center.x + (isCompactFocus ? 14 / state.transform.scale : 6));
       label.setAttribute("y", center.y - (isCompactFocus ? 14 / state.transform.scale : 6));
       if (isCompactFocus) {
@@ -4007,8 +3415,6 @@
     renderOverlay();
     updateBatchCodePanel();
     updateEditor();
-    resetAutoNameInit();
-    initAutoNameFromExisting();
     setStatus("标注已删除。");
     return true;
   }
@@ -4032,8 +3438,6 @@
     renderOverlay();
     updateBatchCodePanel();
     updateEditor();
-    resetAutoNameInit();
-    initAutoNameFromExisting();
     setStatus("标注已删除。");
     return true;
   }
@@ -4116,8 +3520,6 @@
     state.annotations = state.annotations.filter(function(a) { return a.groupId !== groupId; });
     state.groups = state.groups.filter(function(g) { return g.id !== groupId; });
     if (state.activeGroupId === groupId) state.activeGroupId = "";
-    resetAutoNameInit();
-    initAutoNameFromExisting();
     saveData();
     renderDrawingList();
     renderMinimapList();
@@ -4229,8 +3631,9 @@
   }
 
   function handlePointerDown(event) {
-    if (event.button !== 0) return;
+    if (event.button !== 0 && event.button !== 1) return;
     event.preventDefault();
+    stopPanMomentum();
 
     if (event.pointerType === "touch") {
       state.activePointers.set(event.pointerId, {
@@ -4253,13 +3656,22 @@
       }
     }
 
-    if (state.tool === "pan") {
+    if (event.button === 1 || (event.button === 0 && (state.tool === "pan" || spacePanning))) {
       state.drag = {
         type: "pan",
         startX: event.clientX,
         startY: event.clientY,
         originX: state.transform.x,
-        originY: state.transform.y
+        originY: state.transform.y,
+        downX: event.clientX,
+        downY: event.clientY,
+        downTime: Date.now(),
+        lastX: event.clientX,
+        lastY: event.clientY,
+        lastMoveTime: performance.now(),
+        vx: 0,
+        vy: 0,
+        isTouch: event.pointerType === "touch"
       };
       el.viewport.classList.add("grabbing");
       el.viewport.setPointerCapture(event.pointerId);
@@ -4292,11 +3704,20 @@
       state.transform.x = center.x - el.viewport.getBoundingClientRect().left - state.drag.centerImage.x * state.transform.scale;
       state.transform.y = center.y - el.viewport.getBoundingClientRect().top - state.drag.centerImage.y * state.transform.scale;
       applyTransform();
-      renderOverlay();
+      updateOverlayScale();
       return;
     }
 
     if (state.drag.type === "pan") {
+      const now = performance.now();
+      const dt = Math.max(1, now - (state.drag.lastMoveTime || now));
+      const dx = event.clientX - state.drag.lastX;
+      const dy = event.clientY - state.drag.lastY;
+      state.drag.vx = state.drag.vx * 0.4 + (dx / dt) * 0.6;
+      state.drag.vy = state.drag.vy * 0.4 + (dy / dt) * 0.6;
+      state.drag.lastX = event.clientX;
+      state.drag.lastY = event.clientY;
+      state.drag.lastMoveTime = now;
       state.transform.x = state.drag.originX + event.clientX - state.drag.startX;
       state.transform.y = state.drag.originY + event.clientY - state.drag.startY;
       applyTransform();
@@ -4314,7 +3735,7 @@
         y: clamp(original.y + dy, 0, 1)
       }));
       annotation.updatedAt = new Date().toISOString();
-      renderOverlay();
+      renderOverlayOnly();
       return;
     }
   }
@@ -4346,6 +3767,8 @@
       return;
     }
 
+    const finishedDrag = state.drag;
+    const finishedDragType = finishedDrag.type;
     el.viewport.classList.remove("grabbing");
     state.drag = null;
     try {
@@ -4353,11 +3776,65 @@
     } catch (error) {
       // Pointer capture may already be released by the browser.
     }
-    renderOverlay();
+    if (finishedDragType === "move-annotation") {
+      renderOverlay();
+    } else if (finishedDragType === "pinch") {
+      updateOverlayScale();
+    } else if (finishedDragType === "pan" && finishedDrag.isTouch && event.pointerType === "touch") {
+      const moved = Math.hypot(event.clientX - finishedDrag.downX, event.clientY - finishedDrag.downY);
+      const elapsed = Date.now() - finishedDrag.downTime;
+      if (moved < 10 && elapsed < 260) {
+        const now = Date.now();
+        const tapDist = Math.hypot(event.clientX - lastTouchTap.x, event.clientY - lastTouchTap.y);
+        if (now - lastTouchTap.time < 300 && tapDist < 32) {
+          lastTouchTap.time = 0;
+          const rect = el.viewport.getBoundingClientRect();
+          const fitScale = Math.min(rect.width / state.imageSize.width, rect.height / state.imageSize.height) * 0.94;
+          if (state.transform.scale > fitScale * 1.35) {
+            fitToViewport();
+            updateOverlayScale();
+          } else {
+            const targetScale = clamp(Math.max(2.5, fitScale * 2.5), 0.08, 8);
+            zoomAt(event.clientX, event.clientY, 0, targetScale / state.transform.scale);
+          }
+        } else {
+          lastTouchTap = { time: now, x: event.clientX, y: event.clientY };
+        }
+      } else if (Math.hypot(finishedDrag.vx, finishedDrag.vy) > 0.15 && (performance.now() - finishedDrag.lastMoveTime) < 80) {
+        let vx = finishedDrag.vx;
+        let vy = finishedDrag.vy;
+        let prevTime = performance.now();
+        function stepMomentum(now) {
+          const dt = Math.min(32, now - prevTime);
+          prevTime = now;
+          state.transform.x += vx * dt;
+          state.transform.y += vy * dt;
+          applyTransform();
+          const decay = Math.pow(0.92, dt / 16);
+          vx *= decay;
+          vy *= decay;
+          if (Math.hypot(vx, vy) > 0.02) {
+            panMomentumRaf = window.requestAnimationFrame(stepMomentum);
+          } else {
+            panMomentumRaf = 0;
+          }
+        }
+        panMomentumRaf = window.requestAnimationFrame(stepMomentum);
+      }
+    }
   }
 
   function handleGlobalKeydown(event) {
     if (isTypingTarget(event.target)) return;
+
+    if (event.code === "Space") {
+      event.preventDefault();
+      if (!spacePanning) {
+        spacePanning = true;
+        el.viewport.classList.add("space-pan");
+      }
+      return;
+    }
 
     if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "z") {
       if (VIEW_ONLY) return;
@@ -4421,15 +3898,18 @@
     applyTransform();
   }
 
-  function zoomAt(clientX, clientY, deltaY) {
+  function zoomAt(clientX, clientY, deltaY, scaleFactor) {
+    stopPanMomentum();
     const before = screenToImage(clientX, clientY);
-    const factor = deltaY < 0 ? 1.12 : 0.88;
+    const factor = typeof scaleFactor === "number" && scaleFactor > 0
+      ? scaleFactor
+      : Math.exp(-clamp(deltaY, -120, 120) * 0.0022);
     state.transform.scale = clamp(state.transform.scale * factor, 0.08, 8);
     const screen = imageToScreen(before);
     state.transform.x += clientX - screen.x;
     state.transform.y += clientY - screen.y;
     applyTransform();
-    renderOverlay();
+    updateOverlayScale();
   }
 
   function pointerCenter(points) {
@@ -4844,7 +4324,7 @@
         if (!Array.isArray(parsed.annotations)) {
           throw new Error("Invalid annotations");
         }
-        recordUndoSnapshot("导入数据");
+        recordUndoSnapshot("导入数据", { scope: "all" });
         state.groups = Array.isArray(parsed.groups) ? parsed.groups.map(toGroup).filter(Boolean) : [];
         state.collapsedGroups = parsed.collapsedGroups && typeof parsed.collapsedGroups === "object" ? parsed.collapsedGroups : {};
         state.groupSortOrders = parsed.groupSortOrders && typeof parsed.groupSortOrders === "object" ? parsed.groupSortOrders : {};
@@ -4856,8 +4336,6 @@
         renderDrawingList();
         renderOverlay();
         updateEditor();
-        resetAutoNameInit();
-        initAutoNameFromExisting();
         setStatus("数据已导入。");
       } catch (error) {
         setStatus("导入失败，请检查 JSON 文件。");
@@ -4876,696 +4354,6 @@
         "'": "&#39;"
       }[char];
     });
-  }
-
-  function loadDocsData() {
-    try {
-      const raw = localStorage.getItem(DOCS_KEY);
-      if (!raw) return;
-      const parsed = JSON.parse(raw);
-      state.docFolders = Array.isArray(parsed.folders) ? parsed.folders.filter((folder) => folder.id && folder.name) : [];
-      state.docs = Array.isArray(parsed.docs) ? parsed.docs.filter((doc) => doc.id && doc.title) : [];
-      state.activeFolderId = parsed.activeFolderId || "";
-      state.selectedDocId = parsed.selectedDocId || null;
-    } catch (error) {
-      console.warn("Training docs load failed:", error);
-    }
-  }
-
-  function saveDocsData() {
-    saveDocsLocal();
-    scheduleSyncPush();
-  }
-
-  async function loadRepoTrainingDocs() {
-    let manifest;
-    try {
-      const response = await fetch("assets/training-docs-manifest.json");
-      if (!response.ok) return;
-      manifest = await response.json();
-    } catch (error) {
-      return;
-    }
-
-    if (!manifest || !Array.isArray(manifest.docs)) return;
-    const signature = JSON.stringify(manifest.docs.map((item) => ({
-      path: item.path,
-      size: item.size,
-      mtimeMs: item.mtimeMs
-    })));
-    if (signature === trainingManifestSignature) return false;
-    trainingManifestSignature = signature;
-
-    let changed = false;
-    const rootFolderId = "";
-
-    // Create folders from manifest (including empty ones)
-    if (Array.isArray(manifest.folders)) {
-      for (const f of manifest.folders) {
-        if (!f || !f.path || !f.name) continue;
-        const parentPath = String(f.path).split("/").filter(Boolean).slice(0, -1).join("/");
-        const parentResult = getOrCreateDocFolderByPath(parentPath.length ? parentPath : null, rootFolderId, true);
-        changed = parentResult.created || changed;
-        var existingFolder = state.docFolders.find(function(df) {
-          return df.name === f.name && (df.parentId || "") === (parentResult.folderId || "");
-        });
-        if (!existingFolder) {
-          state.docFolders.push({
-            id: folderUid(),
-            name: f.name,
-            parentId: parentResult.folderId || "",
-            createdAt: new Date().toISOString()
-          });
-          changed = true;
-        }
-      }
-    }
-
-    for (const item of manifest.docs) {
-      if (!item || !item.path || !item.name) continue;
-      const folderPath = String(item.path).split(/[\\/]+/).filter(Boolean).slice(0, -1).join("/");
-      const folderResult = getOrCreateDocFolderByPath(folderPath, rootFolderId, true);
-      changed = folderResult.created || changed;
-
-      const existing = state.docs.find((doc) => doc.sourcePath === item.path);
-      if (existing && existing.manifestMtimeMs === item.mtimeMs && existing.manifestSize === item.size) {
-        if (existing.folderId !== folderResult.folderId) {
-          existing.folderId = folderResult.folderId;
-          changed = true;
-        }
-        continue;
-      }
-
-      try {
-        const response = await fetch(item.url, { cache: "no-store" });
-        if (!response.ok) continue;
-        const blob = await response.blob();
-        const file = new File([blob], item.name, { type: item.type || blob.type });
-        const doc = await addTrainingDoc(file, folderResult.folderId, item.path);
-        doc.manifestMtimeMs = item.mtimeMs;
-        doc.manifestSize = item.size;
-        doc.repoManaged = true;
-        changed = true;
-      } catch (error) {
-        console.warn("Repo training doc load failed:", item.path, error);
-      }
-    }
-
-    const manifestPaths = new Set(manifest.docs.map((item) => item.path));
-    const before = state.docs.length;
-    state.docs = state.docs.filter((doc) => !doc.repoManaged || manifestPaths.has(doc.sourcePath));
-    changed = changed || state.docs.length !== before;
-
-    const usedFolderIds = new Set(state.docs.map((doc) => doc.folderId).filter(Boolean));
-    let removedEmptyFolder = true;
-    while (removedEmptyFolder) {
-      removedEmptyFolder = false;
-      const parentIds = new Set(state.docFolders.map((folder) => folder.parentId).filter(Boolean));
-      const nextFolders = state.docFolders.filter((folder) => {
-        if (!folder.repoManaged || usedFolderIds.has(folder.id) || parentIds.has(folder.id)) return true;
-        removedEmptyFolder = true;
-        return false;
-      });
-      state.docFolders = nextFolders;
-      changed = changed || removedEmptyFolder;
-    }
-
-    if (changed) saveDocsData();
-    return changed;
-  }
-
-  function folderTitle(folderId) {
-    if (!folderId) return "全部资料";
-    return state.docFolders.find((folder) => folder.id === folderId)?.name || "全部资料";
-  }
-
-  function childFolders(parentId) {
-    return state.docFolders.filter((folder) => (folder.parentId || "") === (parentId || ""));
-  }
-
-  function docsInFolder(folderId) {
-    if (!folderId) return state.docs;
-    return state.docs.filter((doc) => doc.folderId === folderId);
-  }
-
-  function getFolderPath(folderId) {
-    var parts = [];
-    var currentId = folderId;
-    var visited = new Set();
-    while (currentId && !visited.has(currentId)) {
-      visited.add(currentId);
-      var folder = state.docFolders.find(function(f) { return f.id === currentId; });
-      if (!folder) break;
-      parts.unshift(folder.name);
-      currentId = folder.parentId || "";
-    }
-    return parts.join("/");
-  }
-
-  function getOrCreateDocFolderByPath(path, rootFolderId = "", repoManaged = false) {
-    const parts = String(path || "").split(/[\\/]+/).map((part) => part.trim()).filter(Boolean);
-    let parentId = rootFolderId || "";
-    let created = false;
-
-    for (const part of parts) {
-      let folder = state.docFolders.find((item) => item.name === part && (item.parentId || "") === parentId);
-      if (!folder) {
-        folder = {
-          id: folderUid(),
-          name: part,
-          parentId,
-          repoManaged,
-          createdAt: new Date().toISOString()
-        };
-        state.docFolders.push(folder);
-        created = true;
-      } else if (repoManaged && !folder.repoManaged) {
-        folder.repoManaged = true;
-        created = true;
-      }
-      parentId = folder.id;
-    }
-
-    return { folderId: parentId, created };
-  }
-
-  function switchModule(moduleName) {
-    state.activeModule = moduleName;
-    el.moduleTabs.forEach((button) => {
-      button.classList.toggle("active", button.dataset.module === moduleName);
-    });
-    el.pointModule.hidden = moduleName !== "points";
-    el.docsModule.hidden = moduleName !== "docs";
-    if (moduleName === "docs") {
-      loadRepoTrainingDocs().then(function() {
-        renderDocsModule();
-      });
-    }
-    if (moduleName === "points") renderOverlay();
-  }
-
-  function renderFolderParentOptions() {
-    if (!el.folderParentSelect) return;
-    el.folderParentSelect.innerHTML = "";
-    const rootOption = document.createElement("option");
-    rootOption.value = "";
-    rootOption.textContent = "顶层目录";
-    el.folderParentSelect.appendChild(rootOption);
-    for (const folder of state.docFolders) {
-      const option = document.createElement("option");
-      option.value = folder.id;
-      option.textContent = folder.name;
-      el.folderParentSelect.appendChild(option);
-    }
-    el.folderParentSelect.value = state.activeFolderId || "";
-  }
-
-  function renderFolderTree() {
-    el.folderTree.innerHTML = "";
-    const allButton = document.createElement("button");
-    allButton.type = "button";
-    allButton.className = "folder-item";
-    allButton.classList.toggle("active", !state.activeFolderId);
-    allButton.innerHTML = `<span>全部资料</span><small>${state.docs.length} 篇文档</small>`;
-    allButton.addEventListener("click", () => {
-      state.activeFolderId = "";
-      saveDocsData();
-      renderDocsModule();
-    });
-    el.folderTree.appendChild(allButton);
-
-    const renderBranch = (parentId, depth) => {
-      for (const folder of childFolders(parentId)) {
-        const count = docsInFolder(folder.id).length;
-        const row = document.createElement("div");
-        row.className = "folder-row";
-        row.style.marginLeft = `${depth * 14}px`;
-        const button = document.createElement("button");
-        button.type = "button";
-        button.className = "folder-item";
-        button.classList.toggle("active", state.activeFolderId === folder.id);
-        button.innerHTML = `<span>${escapeHtml(folder.name)}</span><small>${count} 篇文档</small>`;
-        button.addEventListener("click", () => {
-          state.activeFolderId = folder.id;
-          saveDocsData();
-          renderDocsModule();
-        });
-        row.append(button);
-        if (!VIEW_ONLY) {
-          const deleteButton = document.createElement("button");
-          deleteButton.type = "button";
-          deleteButton.className = "folder-delete";
-          deleteButton.title = "删除目录";
-          deleteButton.setAttribute("aria-label", `删除目录 ${folder.name}`);
-          deleteButton.textContent = "×";
-          deleteButton.addEventListener("click", () => deleteDocFolder(folder.id));
-          row.append(deleteButton);
-        }
-        el.folderTree.appendChild(row);
-        renderBranch(folder.id, depth + 1);
-      }
-    };
-    renderBranch("", 0);
-  }
-
-  function renderDocList() {
-    const query = el.docSearchInput.value.trim().toLowerCase();
-    const docs = docsInFolder(state.activeFolderId).filter((doc) => {
-      return !query || `${doc.title} ${doc.sourceFileName || ""}`.toLowerCase().includes(query);
-    });
-    el.docList.innerHTML = "";
-    el.docsCurrentFolder.textContent = folderTitle(state.activeFolderId);
-    el.docsCount.textContent = `${docs.length} docs`;
-
-    if (docs.length === 0) {
-      const empty = document.createElement("div");
-      empty.className = "minimap-empty";
-      empty.textContent = "No documents in this folder.";
-      el.docList.appendChild(empty);
-      return;
-    }
-
-    for (const doc of docs) {
-      const button = document.createElement("button");
-      button.type = "button";
-      button.className = "doc-item";
-      button.classList.toggle("active", doc.id === state.selectedDocId);
-      button.innerHTML = `<span class="doc-title">${escapeHtml(doc.title)}</span><small>${escapeHtml(doc.sourceFileName || "")}</small>`;
-      button.addEventListener("click", () => {
-        state.selectedDocId = doc.id;
-        saveDocsData();
-        renderDocsModule();
-      });
-      el.docList.appendChild(button);
-    }
-  }
-
-  function renderDocReader() {
-    const doc = state.docs.find((item) => item.id === state.selectedDocId);
-    el.docEmptyState.hidden = Boolean(doc);
-    el.docReaderContent.hidden = !doc;
-    if (!doc) return;
-
-    el.docTitleInput.value = doc.title;
-    el.docMeta.textContent = `${doc.sourceFileName || "DOCX"} / ${folderTitle(doc.folderId)} / ${new Date(doc.createdAt).toLocaleString()}`;
-    el.docBody.innerHTML = doc.htmlContent || `<div class="doc-body-placeholder">文档已加入资料库，但暂未解析出可显示正文。</div>`;
-  }
-
-  function renderDocsModule() {
-    renderFolderParentOptions();
-    renderFolderTree();
-    renderDocList();
-    renderDocReader();
-  }
-
-  function addDocFolder() {
-    var name = el.folderNameInput.value.trim();
-    if (!name) {
-      el.folderNameInput.focus();
-      setStatus("请输入目录名称。");
-      return;
-    }
-    var parentId = el.folderParentSelect.value || "";
-    var duplicate = state.docFolders.some(function(f) {
-      return f.name === name && (f.parentId || "") === parentId;
-    });
-    if (duplicate) {
-      setStatus("同级目录已存在。");
-      el.folderNameInput.select();
-      return;
-    }
-    // Create folder on server (if sync enabled)
-    if (syncState.enabled) {
-      var parentFolder = state.docFolders.find(function(f) { return f.id === parentId; });
-      var parentPath = parentFolder ? getFolderPath(parentFolder.id) : "";
-      fetch("/api/folder", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ name: name, parentPath: parentPath })
-      }).catch(function(e) { console.warn("Server folder creation failed:", e); });
-    }
-
-    state.docFolders.push({
-      id: folderUid(),
-      name: name,
-      parentId: parentId,
-      createdAt: new Date().toISOString()
-    });
-    el.folderNameInput.value = "";
-    saveDocsData();
-    renderDocsModule();
-    setStatus("目录已新增。");
-  }
-
-  function collectFolderIds(folderId) {
-    const ids = new Set([folderId]);
-    let changed = true;
-    while (changed) {
-      changed = false;
-      for (const folder of state.docFolders) {
-        if (!ids.has(folder.id) && ids.has(folder.parentId || "")) {
-          ids.add(folder.id);
-          changed = true;
-        }
-      }
-    }
-    return ids;
-  }
-
-  function deleteDocFolder(folderId) {
-    const folder = state.docFolders.find((item) => item.id === folderId);
-    if (!folder) return;
-    // repaired invalid text literal
-    const ids = collectFolderIds(folderId);
-
-    // Delete from server disk
-    if (syncState.enabled) {
-      var folderPath = getFolderPath(folderId);
-      fetch("/api/delete?path=" + encodeURIComponent(folderPath), { method: "DELETE" })
-        .catch(function(e) { console.warn("Server folder delete failed:", e); });
-    }
-
-    state.docFolders = state.docFolders.filter((item) => !ids.has(item.id));
-    state.docs = state.docs.filter((doc) => !ids.has(doc.folderId));
-    if (ids.has(state.activeFolderId)) state.activeFolderId = "";
-    if (!state.docs.some((doc) => doc.id === state.selectedDocId)) state.selectedDocId = null;
-    saveDocsData();
-    renderDocsModule();
-  }
-
-  function seedTrainingDocs() {
-    const seedTag = "sample-training-seed";
-    const existingSample = state.docs.find((doc) => Array.isArray(doc.tags) && doc.tags.includes(seedTag));
-    if (existingSample) {
-      state.activeFolderId = existingSample.folderId || "";
-      state.selectedDocId = existingSample.id;
-      saveDocsData();
-      renderDocsModule();
-      setStatus("Sample docs already exist.");
-      return;
-    }
-    const now = new Date().toISOString();
-    const folderByPath = new Map();
-    const getFolder = (path) => {
-      const parts = path.split("/").filter(Boolean);
-      let parentId = "";
-      let key = "";
-      for (const part of parts) {
-        key = key ? key + "/" + part : part;
-        let folder = folderByPath.get(key) || state.docFolders.find((item) => item.name === part && (item.parentId || "") === parentId);
-        if (!folder) {
-          folder = { id: folderUid(), name: part, parentId, createdAt: now };
-          state.docFolders.push(folder);
-        }
-        folderByPath.set(key, folder);
-        parentId = folder.id;
-      }
-      return parentId;
-    };
-    ["Mechanical/Conveyor/Belt", "Mechanical/Maintenance/Daily", "Electrical/Power/MCC", "IT/PLC/Network"].forEach(getFolder);
-    const makeDoc = (title, folderPath, items) => ({
-      id: docUid(), title, folderId: getFolder(folderPath), sourceFileName: title + ".sample", size: 0, type: "sample",
-      linkedPointIds: [], tags: [seedTag], createdAt: now, updatedAt: now,
-      htmlContent: '<section class="sample-doc-section"><h3>Reference</h3><ul>' + items.map((item) => "<li>" + escapeHtml(item) + "</li>").join("") + "</ul></section>",
-      textContent: items.join("\n"), parseStatus: "sample"
-    });
-    const samples = [
-      makeDoc("Belt daily inspection", "Mechanical/Maintenance/Daily", ["Check belt tracking, rollers, and tension.", "Record device code and point code."]),
-      makeDoc("MCC power-on checklist", "Electrical/Power/MCC", ["Confirm cabinet number and circuit name.", "Check voltage and HMI status after power-on."]),
-      makeDoc("PLC network troubleshooting", "IT/PLC/Network", ["Check switch power, ports, and fiber status.", "Isolate by area and record affected points."])
-    ];
-    state.docs.push(...samples);
-    state.activeFolderId = samples[0].folderId;
-    state.selectedDocId = samples[0].id;
-    saveDocsData();
-    renderDocsModule();
-    setStatus("Sample docs created.");
-  }
-
-  async function uploadDocs(files) {
-    const list = Array.from(files || []);
-    if (list.length === 0) return;
-    setStatus("正在上传...");
-    for (const file of list) {
-      // Upload raw file to server
-      if (syncState.enabled) {
-        try {
-          var formData = new FormData();
-          formData.append("file", file);
-          var folder = state.docFolders.find(function(f) { return f.id === state.activeFolderId; });
-          var folderPath = folder ? getFolderPath(folder.id) : "";
-          var uploadUrl = SYNC_ENDPOINT.replace("/api/data", "/api/upload");
-          if (folderPath) uploadUrl += "?folder=" + encodeURIComponent(folderPath);
-          var resp = await fetch(uploadUrl, { method: "POST", body: formData });
-          if (resp.ok) {
-            var result = await resp.json();
-            // Also add to local state for immediate viewing
-            await addTrainingDoc(file, state.activeFolderId || "", result.path || "");
-          } else {
-            await addTrainingDoc(file, state.activeFolderId || "");
-          }
-        } catch (e) {
-          console.warn("Upload to server failed, local only:", e);
-          await addTrainingDoc(file, state.activeFolderId || "");
-        }
-      } else {
-        await addTrainingDoc(file, state.activeFolderId || "");
-      }
-    }
-    state.selectedDocId = state.docs[state.docs.length - 1]?.id || null;
-    el.docUploadInput.value = "";
-    saveDocsData();
-    renderDocsModule();
-    setStatus("上传完成。");
-  }
-
-  async function addTrainingDoc(file, folderId, sourcePath = "") {
-    const parsed = await parseTrainingFile(file);
-    const now = new Date().toISOString();
-    const doc = {
-      id: docUid(),
-      title: file.name.replace(/\.(docx|pdf|xlsx|xls|csv|pptx)$/i, ""),
-      folderId: folderId || "",
-      sourceFileName: file.name,
-      sourcePath,
-      size: file.size,
-      type: file.type,
-      linkedPointIds: [],
-      tags: [],
-      createdAt: now,
-      updatedAt: now,
-      htmlContent: parsed.html,
-      textContent: parsed.text,
-      parseStatus: parsed.status
-    };
-
-    const existing = sourcePath
-      ? state.docs.find((item) => item.sourcePath === sourcePath)
-      : null;
-    if (existing) {
-      Object.assign(existing, doc, { id: existing.id, createdAt: existing.createdAt || now });
-      return existing;
-    }
-    state.docs.push(doc);
-    return doc;
-  }
-
-  async function parseTrainingFile(file) {
-    const ext = file.name.split(".").pop().toLowerCase();
-    try {
-      if (ext === "docx") return await parseDocxFile(file);
-      if (ext === "pptx") return await parsePptxFile(file);
-      if (ext === "xlsx" || ext === "xls" || ext === "csv") return await parseSpreadsheetFile(file);
-      if (ext === "pdf") return await parsePdfFile(file);
-      return {
-        html: `<div class="doc-body-placeholder">暂不支持解析 ${escapeHtml(ext)} 文件，但已保存文件条目。</div>`,
-        text: "",
-        status: "unsupported"
-      };
-    } catch (error) {
-      console.warn("File parse failed:", file.name, error);
-      return {
-        html: `<div class="doc-body-placeholder">解析失败：${escapeHtml(error.message || "未知错误")}。文件条目已保存。</div>`,
-        text: "",
-        status: "failed"
-      };
-    }
-  }
-
-  async function parseDocxFile(file) {
-    // repaired invalid text literal
-    var zip, documentXml;
-    try {
-      zip = await window.JSZip.loadAsync(await file.arrayBuffer());
-    } catch (e) {
-      throw new Error("文件不是有效的 DOCX/ZIP 格式");
-    }
-    var docPaths = ["word/document.xml", "word/document2.xml"];
-    for (var p = 0; p < docPaths.length; p++) {
-      var entry = zip.file(docPaths[p]);
-      if (entry) {
-        try { documentXml = await entry.async("text"); } catch (e) {}
-        if (documentXml) break;
-      }
-    }
-    if (!documentXml) {
-      var allFiles = Object.keys(zip.files).slice(0, 20).join(", ");
-      // repaired invalid text literal
-    }
-
-    // Extract images from word/media/
-    var imageMap = {};
-    var mediaFiles = Object.keys(zip.files).filter(function(name) {
-      return /^word\/media\//.test(name);
-    });
-    for (var i = 0; i < mediaFiles.length; i++) {
-      var mediaName = mediaFiles[i];
-      try {
-        var imgEntry = zip.file(mediaName);
-        if (!imgEntry) continue;
-        var blob = await imgEntry.async("uint8array");
-        var ext = mediaName.split(".").pop().toLowerCase();
-        var mime = ext === "png" ? "image/png" : ext === "jpg" || ext === "jpeg" ? "image/jpeg" : ext === "gif" ? "image/gif" : ext === "bmp" ? "image/bmp" : ext === "svg" ? "image/svg+xml" : "application/octet-stream";
-        var binary = "";
-        for (var j = 0; j < blob.length; j++) {
-          binary += String.fromCharCode(blob[j]);
-        }
-        imageMap[mediaName] = "data:" + mime + ";base64," + btoa(binary);
-      } catch (e) { console.warn("Image extract failed:", mediaName, e); }
-    }
-
-    var paragraphs = extractWordParagraphs(documentXml);
-    var text = paragraphs.join("\n");
-    var html = paragraphs.length
-      ? paragraphs.map(function(line) { return "<p>" + escapeHtml(line) + "</p>"; }).join("")
-      : "<div class=\"doc-body-placeholder\">Word 鏂囦欢宸茶鍙栵紝浣嗘病鏈夋彁鍙栧埌姝ｆ枃銆?/div>";
-
-    // Replace image references with base64 img tags
-    for (var key in imageMap) {
-      if (imageMap.hasOwnProperty(key)) {
-        var dataUri = imageMap[key];
-        // Replace r:embed references (simplified: just add images at end)
-        html += "<p><img src=\"" + dataUri + "\" style=\"max-width:100%;\" alt=\"\"></p>";
-      }
-    }
-
-    return {
-      html: html,
-      text: text,
-      status: "parsed"
-    };
-  }
-
-  async function parsePptxFile(file) {
-    // repaired invalid text literal
-    const zip = await window.JSZip.loadAsync(await file.arrayBuffer());
-    const slideFiles = Object.keys(zip.files)
-      .filter((name) => /^ppt\/slides\/slide\d+\.xml$/.test(name))
-      .sort((a, b) => Number(a.match(/slide(\d+)/)?.[1] || 0) - Number(b.match(/slide(\d+)/)?.[1] || 0));
-    const slides = [];
-    for (const slideFile of slideFiles) {
-      const xml = await zip.file(slideFile).async("text");
-      const lines = extractXmlText(xml, "a:t");
-      slides.push(lines.join(" ").trim());
-    }
-    const filtered = slides.filter(Boolean);
-    return {
-      html: filtered.length
-        ? filtered.map((text, index) => `<section class="doc-slide"><h3>绗?${index + 1} 椤?/h3><p>${escapeHtml(text)}</p></section>`).join("")
-        : `<div class="doc-body-placeholder">PPT 鏂囦欢宸茶鍙栵紝浣嗘病鏈夋彁鍙栧埌鏂囧瓧銆?/div>`,
-      text: filtered.join("\n"),
-      status: "parsed"
-    };
-  }
-
-  async function parseSpreadsheetFile(file) {
-    // repaired invalid text literal
-    const workbook = window.XLSX.read(await file.arrayBuffer(), { type: "array" });
-    const parts = [];
-    const textParts = [];
-    for (const sheetName of workbook.SheetNames) {
-      const rows = window.XLSX.utils.sheet_to_json(workbook.Sheets[sheetName], { header: 1, blankrows: false });
-      textParts.push(sheetName, ...rows.map((row) => row.join("\t")));
-      parts.push(`<section class="doc-sheet"><h3>${escapeHtml(sheetName)}</h3>${rowsToTable(rows)}</section>`);
-    }
-    return {
-      html: parts.join("") || `<div class="doc-body-placeholder">表格文件已读取，但没有提取到内容。</div>`,
-      text: textParts.join("\n"),
-      status: "parsed"
-    };
-  }
-
-  async function parsePdfFile(file) {
-    const pdfjs = await import("./node_modules/pdfjs-dist/build/pdf.mjs");
-    pdfjs.GlobalWorkerOptions.workerSrc = "./node_modules/pdfjs-dist/build/pdf.worker.mjs";
-    const pdf = await pdfjs.getDocument({ data: new Uint8Array(await file.arrayBuffer()) }).promise;
-    const pages = [];
-    for (let pageNumber = 1; pageNumber <= pdf.numPages; pageNumber++) {
-      const page = await pdf.getPage(pageNumber);
-      const content = await page.getTextContent();
-      const text = content.items.map((item) => item.str).join(" ").trim();
-      pages.push(text);
-    }
-    const filtered = pages.filter(Boolean);
-    return {
-      html: filtered.length
-        ? filtered.map((text, index) => `<section class="doc-pdf-page"><h3>绗?${index + 1} 椤?/h3><p>${escapeHtml(text)}</p></section>`).join("")
-        : `<div class="doc-body-placeholder">PDF 宸茶鍙栵紝浣嗘病鏈夋彁鍙栧埌鏂囧瓧銆?/div>`,
-      text: filtered.join("\n"),
-      status: "parsed"
-    };
-  }
-
-  function extractWordParagraphs(xml) {
-    const doc = new DOMParser().parseFromString(xml, "application/xml");
-    return Array.from(doc.getElementsByTagName("w:p")).map((paragraph) => {
-      return Array.from(paragraph.childNodes).map((node) => {
-        return Array.from(node.getElementsByTagName ? node.getElementsByTagName("w:t") : [])
-          .map((textNode) => textNode.textContent)
-          .join("");
-      }).join("").trim();
-    }).filter(Boolean);
-  }
-
-  function extractXmlText(xml, tagName) {
-    const doc = new DOMParser().parseFromString(xml, "application/xml");
-    return Array.from(doc.getElementsByTagName(tagName)).map((node) => node.textContent || "").filter(Boolean);
-  }
-
-  function rowsToTable(rows) {
-    if (!rows.length) return `<div class="doc-body-placeholder">绌哄伐浣滆〃</div>`;
-    return `<div class="doc-table-wrap"><table class="doc-table">${rows.map((row) => {
-      return `<tr>${row.map((cell) => `<td>${escapeHtml(cell == null ? "" : cell)}</td>`).join("")}</tr>`;
-    }).join("")}</table></div>`;
-  }
-
-  function updateSelectedDocTitle() {
-    const doc = state.docs.find((item) => item.id === state.selectedDocId);
-    if (!doc) return;
-    // repaired invalid text literal
-    doc.updatedAt = new Date().toISOString();
-    saveDocsData();
-    renderDocsModule();
-  }
-
-  function deleteSelectedDoc() {
-    if (!state.selectedDocId) return;
-    var doc = state.docs.find(function(d) { return d.id === state.selectedDocId; });
-    if (!doc) return;
-    // repaired invalid text literal
-
-    // Delete from server disk
-    if (syncState.enabled) {
-      var folderPath = doc.folderId ? getFolderPath(doc.folderId) : "";
-      var filePath = folderPath ? folderPath + "/" + doc.sourceFileName : doc.sourceFileName;
-      fetch("/api/delete?path=" + encodeURIComponent(filePath), { method: "DELETE" })
-        .catch(function(e) { console.warn("Server delete failed:", e); });
-    }
-
-    state.docs = state.docs.filter(function(d) { return d.id !== state.selectedDocId; });
-    state.selectedDocId = null;
-    saveDocsData();
-    renderDocsModule();
   }
 
   function setMobileUiHidden(hidden, persist) {
@@ -5612,6 +4400,32 @@
     ["gesturestart", "gesturechange", "gestureend"].forEach((eventName) => {
       document.addEventListener(eventName, preventPageZoom, { passive: false });
     });
+    el.viewport.addEventListener("gesturestart", (event) => {
+      event.preventDefault();
+      if (state.activePointers.size > 0) return;
+      stopPanMomentum();
+      safariGesture = {
+        startScale: state.transform.scale,
+        lastScale: event.scale || 1
+      };
+    }, { passive: false });
+    el.viewport.addEventListener("gesturechange", (event) => {
+      event.preventDefault();
+      if (state.activePointers.size > 0 || !safariGesture) return;
+      const nextScale = event.scale || 1;
+      const ratio = nextScale / (safariGesture.lastScale || 1);
+      safariGesture.lastScale = nextScale;
+      if (Number.isFinite(ratio) && ratio > 0 && ratio !== 1) {
+        const rect = el.viewport.getBoundingClientRect();
+        const cx = Number.isFinite(event.clientX) && event.clientX !== 0 ? event.clientX : rect.left + rect.width / 2;
+        const cy = Number.isFinite(event.clientY) && event.clientY !== 0 ? event.clientY : rect.top + rect.height / 2;
+        zoomAt(cx, cy, 0, ratio);
+      }
+    }, { passive: false });
+    el.viewport.addEventListener("gestureend", (event) => {
+      event.preventDefault();
+      safariGesture = null;
+    }, { passive: false });
     el.viewport.addEventListener("touchmove", (event) => {
       if (event.touches && event.touches.length > 1) event.preventDefault();
     }, { passive: false });
@@ -5619,27 +4433,7 @@
     document.querySelectorAll(".tool-button").forEach((button) => {
       button.addEventListener("click", () => setTool(button.dataset.tool));
     });
-    el.moduleTabs.forEach((button) => {
-      button.addEventListener("click", () => switchModule(button.dataset.module));
-    });
-    if (el.addFolderButton) el.addFolderButton.addEventListener("click", addDocFolder);
-    if (el.seedDocsButton) el.seedDocsButton.addEventListener("click", seedTrainingDocs);
-    if (el.folderNameInput) el.folderNameInput.addEventListener("keydown", (event) => {
-      if (event.key === "Enter") {
-        event.preventDefault();
-        addDocFolder();
-      }
-    });
-    if (el.docUploadInput) el.docUploadInput.addEventListener("change", () => uploadDocs(el.docUploadInput.files));
-    if (el.docSearchInput) el.docSearchInput.addEventListener("input", renderDocList);
-    if (el.docTitleInput) {
-      el.docTitleInput.readOnly = VIEW_ONLY;
-      if (!VIEW_ONLY) {
-        el.docTitleInput.addEventListener("change", updateSelectedDocTitle);
-        el.docTitleInput.addEventListener("blur", updateSelectedDocTitle);
-      }
-    }
-    if (el.deleteDocButton && !VIEW_ONLY) el.deleteDocButton.addEventListener("click", deleteSelectedDoc);
+
     if (el.fitButton) el.fitButton.addEventListener("click", fitToViewport);
     if (el.mobileUiToggle) {
       el.mobileUiToggle.addEventListener("click", function() {
@@ -5659,18 +4453,10 @@
       });
     }
     if (el.addGroupButton && !VIEW_ONLY) el.addGroupButton.addEventListener("click", (event) => {
-      if (event.defaultPrevented) return;
       event.preventDefault();
       event.stopPropagation();
       addGroup();
     });
-    document.addEventListener("click", (event) => {
-      if (!VIEW_ONLY && event.target === el.addGroupButton) {
-        event.preventDefault();
-        event.stopPropagation();
-        addGroup();
-      }
-    }, true);
     document.addEventListener("pointerdown", (event) => {
       if (event.target instanceof Element && event.target.closest(".group-context-menu")) {
         return;
@@ -5689,7 +4475,13 @@
     document.addEventListener("keydown", (event) => {
       if (event.key === "Escape") hideGroupContextMenu();
     });
-    if (el.setBackupButton && !VIEW_ONLY) el.setBackupButton.addEventListener("click", setBackupFile);
+    if (el.setBackupButton) {
+      if (!window.showSaveFilePicker) {
+        el.setBackupButton.hidden = true;
+      } else if (!VIEW_ONLY) {
+        el.setBackupButton.addEventListener("click", setBackupFile);
+      }
+    }
     if (el.groupNameInput && !VIEW_ONLY) el.groupNameInput.addEventListener("keydown", (event) => {
       if (event.key === "Enter") {
         event.preventDefault();
@@ -5744,8 +4536,39 @@
     el.viewport.addEventListener("pointermove", handlePointerMove);
     el.viewport.addEventListener("pointerup", handlePointerUp);
     el.viewport.addEventListener("pointercancel", handlePointerUp);
+    el.viewport.addEventListener("contextmenu", (event) => {
+      event.preventDefault();
+      if (state.tool === "point") {
+        setTool("pan");
+        setStatus("已切换为浏览模式。");
+      } else if (state.selectedId) {
+        clearSelection();
+      }
+    });
     el.viewport.addEventListener("wheel", (event) => {
       event.preventDefault();
+      if (event.ctrlKey || event.metaKey) {
+        trackpadPanUntil = 0;
+        const pinchFactor = Math.exp(-clamp(event.deltaY, -60, 60) * (event.ctrlKey ? 0.01 : 0.0025));
+        zoomAt(event.clientX, event.clientY, event.deltaY, pinchFactor);
+        return;
+      }
+      if (IS_MAC) {
+        const now = performance.now();
+        const hasWheelDelta = typeof event.wheelDeltaY === "number" && event.wheelDeltaY !== 0;
+        const isClassicMouseWheel = event.deltaMode !== 0 ||
+          (Math.abs(event.deltaX) === 0 && hasWheelDelta && event.wheelDeltaY % 120 === 0 && Math.abs(event.deltaY) >= 40);
+        if (Math.abs(event.deltaX) > 0 || !isClassicMouseWheel || now < trackpadPanUntil) {
+          if (Math.abs(event.deltaX) > 0 || !isClassicMouseWheel) {
+            trackpadPanUntil = now + 260;
+          }
+          stopPanMomentum();
+          state.transform.x -= event.deltaX;
+          state.transform.y -= event.deltaY;
+          applyTransform();
+          return;
+        }
+      }
       zoomAt(event.clientX, event.clientY, event.deltaY);
     }, { passive: false });
     el.searchButton.addEventListener("click", search);
@@ -5756,6 +4579,51 @@
     el.searchInput.addEventListener("keydown", (event) => {
       if (event.key === "Enter") search();
     });
+    el.searchInput.addEventListener("focus", () => {
+      if (isCompactViewport() && el.mobileDeviceInfoPanel) {
+        el.mobileDeviceInfoPanel.hidden = true;
+      }
+    });
+    el.searchInput.addEventListener("blur", () => {
+      if (isCompactViewport() && el.mobileDeviceInfoPanel && state.deviceInfoVisible && getSelected()) {
+        window.setTimeout(() => {
+          if (document.activeElement !== el.searchInput) {
+            el.mobileDeviceInfoPanel.hidden = false;
+          }
+        }, 120);
+      }
+    });
+    window.addEventListener("keyup", (event) => {
+      if (event.code === "Space" && spacePanning) {
+        spacePanning = false;
+        el.viewport.classList.remove("space-pan");
+      }
+    });
+    window.addEventListener("blur", () => {
+      if (spacePanning) {
+        spacePanning = false;
+        el.viewport.classList.remove("space-pan");
+      }
+    });
+    if (IS_NATIVE_APP && window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.App) {
+      window.Capacitor.Plugins.App.addListener("backButton", () => {
+        if (el.searchResults && el.searchResults.children.length > 0) {
+          hideSearchResults();
+          el.searchInput.blur();
+          return;
+        }
+        if (state.selectedId || state.bulkHighlightIds.size > 0) {
+          state.bulkHighlightIds.clear();
+          clearSelection();
+          return;
+        }
+        if (hasRenderPrefixes()) {
+          clearPlcFilter();
+          return;
+        }
+        window.Capacitor.Plugins.App.exitApp();
+      });
+    }
     if (el.bulkHighlightButton) {
       el.bulkHighlightButton.addEventListener("click", bulkHighlightPoints);
     }
@@ -5847,17 +4715,13 @@
   }
 
   function startManifestSync() {
+    if (IS_NATIVE_APP || IS_STATIC_HOST) return;
     const intervalMs = isCompactViewport() ? 30000 : 10000;
     window.setInterval(async () => {
       const drawingsChanged = await loadDrawingManifest();
       if (drawingsChanged) {
         renderDrawingList();
         switchDrawing(state.currentDrawingId);
-      }
-
-      if (state.activeModule === "docs") {
-        const docsChanged = await loadRepoTrainingDocs();
-        if (docsChanged) renderDocsModule();
       }
     }, intervalMs);
   }
@@ -5868,7 +4732,7 @@
 
   // Phase 1: Critical path — show the drawing as fast as possible
   await loadDrawingManifest();
-  loadData();
+  await loadData();
   restoreCurrentDrawingLocal();
   restoreMobileUiState();
   bindEvents();
@@ -5880,7 +4744,6 @@
   updateBatchCodePanel();
 
   // Phase 2: Non-critical — load in background without blocking first paint
-  loadDocsData();
   loadResponsibilityZones();
 
   // Phase 3: Data sync — async, re-render when data arrives
@@ -5889,7 +4752,6 @@
     restoreCurrentDrawingLocal();
     renderDrawingList();
     renderDuplicatePanel();
-    if (state.activeModule === "docs") renderDocsModule();
     switchDrawing(state.currentDrawingId, { save: false });
     updateBatchCodePanel();
   });

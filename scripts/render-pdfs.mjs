@@ -105,7 +105,7 @@ async function renderPdf(fileName, previousDrawings) {
 
   const page = await doc.getPage(1);
   const baseViewport = page.getViewport({ scale: 1 });
-  const targetLongestSide = 3600;
+  const targetLongestSide = 4800;
   const scale = Math.min(5, targetLongestSide / Math.max(baseViewport.width, baseViewport.height));
   const viewport = page.getViewport({ scale });
   const canvasFactory = new NodeCanvasFactory();

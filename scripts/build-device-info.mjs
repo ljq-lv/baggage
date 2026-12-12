@@ -25,10 +25,7 @@ const labels = header.map((value, index) => {
   return cleanLabel(value, "字段" + (index + 1));
 });
 
-const items = {};
-const duplicates = [];
 let responsibilityZones = {};
-
 try {
   const responsibilityPayload = JSON.parse(await fs.readFile(responsibilityPath, "utf8"));
   responsibilityZones = responsibilityPayload && responsibilityPayload.items && typeof responsibilityPayload.items === "object"
@@ -43,45 +40,42 @@ function firstFourDigits(value) {
   return match ? match[0] : "";
 }
 
+// Columnar v2 format: store column names once instead of repeating {"label":...,"value":...} for all 8,600+ rows
+const columns = ["责任分队", "责任区域", ...labels.slice(1)];
+const items = {};
+const duplicates = [];
+
 for (let rowIndex = 1; rowIndex < rows.length; rowIndex++) {
   const row = rows[rowIndex] || [];
   const code = cleanValue(row[0]);
   if (!code) continue;
 
-  const fields = [];
   const responsibility = responsibilityZones[firstFourDigits(code)];
-  if (responsibility) {
-    fields.push({ label: "责任分队", value: responsibility.team });
-    if (responsibility.location) fields.push({ label: "责任区域", value: responsibility.location });
-  }
+  const values = [
+    responsibility ? responsibility.team : "",
+    responsibility && responsibility.location ? responsibility.location : ""
+  ];
+
   for (let colIndex = 1; colIndex < labels.length; colIndex++) {
-    const value = cleanValue(row[colIndex]);
-    if (!value) continue;
-    fields.push({
-      label: labels[colIndex],
-      value
-    });
+    values.push(cleanValue(row[colIndex]));
   }
 
-  const item = {
-    code,
-    sheet: sheetName,
-    row: rowIndex + 1,
-    fields,
-    note: fields.map((field) => field.label + ": " + field.value).join("；")
-  };
+  while (values.length > 0 && !values[values.length - 1]) {
+    values.pop();
+  }
 
   if (items[code]) duplicates.push(code);
-  items[code] = item;
+  items[code] = values;
 }
 
 const payload = {
-  version: 1,
+  version: 2,
   source: path.basename(sourcePath),
   sheet: sheetName,
   generatedAt: new Date().toISOString(),
   count: Object.keys(items).length,
   duplicates: Array.from(new Set(duplicates)),
+  columns,
   items
 };
 
@@ -90,6 +84,7 @@ await fs.writeFile(outputPath, JSON.stringify(payload), "utf8");
 console.log(JSON.stringify({
   outputPath,
   sheetName,
+  version: 2,
   count: payload.count,
   duplicates: payload.duplicates.length
 }, null, 2));
