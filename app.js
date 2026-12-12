@@ -2746,9 +2746,12 @@
       el.currentDrawingTitle.textContent = drawing.title;
     }
     el.image.dataset.fallbackSrc = drawing.image || "";
-    el.minimapImage.dataset.fallbackSrc = drawing.image || "";
+    el.image.dataset.retryCount = "0";
     el.image.src = imageSrc;
-    el.minimapImage.src = imageSrc;
+    if (!isCompactViewport() && el.minimapImage && el.minimapBody && !el.minimapBody.hidden) {
+      el.minimapImage.dataset.fallbackSrc = drawing.image || "";
+      el.minimapImage.src = imageSrc;
+    }
     // Fallback: poll image.complete in case load event doesn't fire (mobile Safari)
     clearInterval(el.image._pollTimer);
     if (srcChanged) {
@@ -4729,6 +4732,8 @@
     window.addEventListener("resize", renderOverlay);
     el.image.addEventListener("load", () => {
       clearTimeout(el.image._loadTimeout);
+      clearTimeout(el.image._retryTimer);
+      el.image.dataset.retryCount = "0";
       el.viewport.classList.remove("loading");
       var overlay = document.getElementById("loadingOverlay");
       if (overlay) overlay.hidden = true;
@@ -4752,12 +4757,25 @@
       }
       renderOverlay();
       renderMinimap();
+      if (!window.__baggageFloorWarmupSent && "serviceWorker" in navigator) {
+        window.__baggageFloorWarmupSent = true;
+        window.setTimeout(function() {
+          navigator.serviceWorker.ready.then(function(reg) {
+            if (reg.active) reg.active.postMessage({ type: "WARMUP_FLOORS" });
+          }).catch(function() {});
+        }, 1500);
+      }
     });
     el.image.addEventListener("error", () => {
       var fallbackSrc = el.image.dataset.fallbackSrc || "";
-      if (fallbackSrc && el.image.getAttribute("src") !== fallbackSrc) {
-        el.image.src = fallbackSrc;
-        el.minimapImage.src = fallbackSrc;
+      var retryCount = Number(el.image.dataset.retryCount || "0");
+      if (fallbackSrc && retryCount < 2) {
+        el.image.dataset.retryCount = String(retryCount + 1);
+        clearTimeout(el.image._retryTimer);
+        el.image._retryTimer = setTimeout(function() {
+          var sep = fallbackSrc.indexOf("?") === -1 ? "?" : "&";
+          el.image.src = retryCount === 0 ? fallbackSrc : (fallbackSrc + sep + "r=" + Date.now());
+        }, retryCount === 0 ? 700 : 1800);
         return;
       }
       clearTimeout(el.image._loadTimeout);

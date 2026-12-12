@@ -1,10 +1,10 @@
-const CACHE_NAME = "baggage-offline-v20261212-ui4";
+const CACHE_NAME = "baggage-offline-v20261212-ui5";
 
 const CORE_ASSETS = [
   "./",
   "index.html",
-  "app.js?v=20261212-ui4",
-  "styles.css?v=20261212-ui4",
+  "app.js?v=20261212-ui5",
+  "styles.css?v=20261212-ui5",
   "manifest.webmanifest",
   "assets/icon-192.png",
   "assets/apple-touch-icon.png",
@@ -34,7 +34,11 @@ const FLOOR_IMAGES = [
   "assets/floors/overview-3d.jpg?v=4800"
 ];
 
+let warmingFloors = false;
+
 async function precacheFloorImages() {
+  if (warmingFloors) return;
+  warmingFloors = true;
   try {
     const cache = await caches.open(CACHE_NAME);
     for (const url of FLOOR_IMAGES) {
@@ -46,10 +50,13 @@ async function precacheFloorImages() {
           await cache.put(url, response.clone());
         }
       } catch (err) {
-        // Ignore single image fetch failure; it will be cached on next visit.
+        // Ignore transient failure; will retry on next session or visit.
       }
     }
-  } catch (err) {}
+  } catch (err) {
+  } finally {
+    warmingFloors = false;
+  }
 }
 
 self.addEventListener("install", (event) => {
@@ -69,10 +76,13 @@ self.addEventListener("activate", (event) => {
           .map((key) => caches.delete(key))
       ))
       .then(() => self.clients.claim())
-      .then(() => {
-        precacheFloorImages();
-      })
   );
+});
+
+self.addEventListener("message", (event) => {
+  if (event.data && event.data.type === "WARMUP_FLOORS") {
+    precacheFloorImages();
+  }
 });
 
 self.addEventListener("fetch", (event) => {
@@ -93,7 +103,10 @@ self.addEventListener("fetch", (event) => {
           }
           return response;
         })
-        .catch(() => caches.match("index.html").then((res) => res || caches.match("./")))
+        .catch(async () => {
+          const cached = (await caches.match("index.html")) || (await caches.match("./"));
+          return cached || Response.error();
+        })
     );
     return;
   }
@@ -109,7 +122,10 @@ self.addEventListener("fetch", (event) => {
           }
           return response;
         })
-        .catch(() => caches.match(request, { ignoreSearch: true }));
+        .catch(async () => {
+          const fallback = await caches.match(request, { ignoreSearch: true });
+          return fallback || Response.error();
+        });
     })
   );
 });

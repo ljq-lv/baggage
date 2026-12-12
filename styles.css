@@ -1034,28 +1034,33 @@ textarea {
   display: none;
 }
 
-.mobile-plc-bucket {
+.mobile-plc-chip.mobile-plc-bucket {
   background: #f1f5f9;
   border-color: #cbd5e1;
+  color: var(--text);
 }
 
-.mobile-plc-bucket.active {
+.mobile-plc-chip.mobile-plc-bucket.active {
   background: var(--accent);
   border-color: var(--accent);
   color: #fff;
 }
 
-.mobile-plc-bucket.active small {
-  color: rgba(255, 255, 255, 0.85);
+.mobile-plc-chip.mobile-plc-bucket.active strong {
+  color: #fff;
 }
 
-.mobile-plc-bucket.has-selected {
+.mobile-plc-chip.mobile-plc-bucket.active small {
+  color: rgba(255, 255, 255, 0.88);
+}
+
+.mobile-plc-chip.mobile-plc-bucket.has-selected {
   border-color: var(--accent);
   background: #e8f5f3;
   color: var(--accent-dark);
 }
 
-.mobile-plc-subbucket {
+.mobile-plc-chip.mobile-plc-subbucket {
   background: #f8fafc;
   border-color: #cbd5e1;
 }
