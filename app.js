@@ -37,6 +37,7 @@
     renderPrefix: "",
     renderPrefixes: new Set(),
     mobilePlcBucket: "",
+    mobilePlcSubBucket: "",
     bulkHighlightIds: new Set(),
     bulkHighlightLabelsVisible: true,
     selectedId: null,
@@ -1207,6 +1208,7 @@
     state.renderPrefixes = new Set();
     state.renderPrefix = "";
     state.mobilePlcBucket = "";
+    state.mobilePlcSubBucket = "";
     state.activeGroupId = "";
     state.selectedId = null;
     state.highlightedId = null;
@@ -1263,6 +1265,12 @@
     return text.slice(0, 2).toUpperCase() || "其他";
   }
 
+  function plcSubBucketKey(prefix) {
+    var text = String(prefix || "").trim();
+    if (/^\d{4,}$/.test(text)) return text.slice(0, 3);
+    return text.slice(0, 3).toUpperCase() || "其他";
+  }
+
   function renderMobilePlcList() {
     if (!el.mobilePlcList) return;
     el.mobilePlcList.innerHTML = "";
@@ -1298,6 +1306,7 @@
     if (useTwoLevel) {
       if (state.mobilePlcBucket && !buckets.has(state.mobilePlcBucket)) {
         state.mobilePlcBucket = "";
+        state.mobilePlcSubBucket = "";
       }
       if (!state.mobilePlcBucket && selectedPrefixes.length) {
         var selectedBucket = plcBucketKey(selectedPrefixes[0]);
@@ -1332,6 +1341,7 @@
         btn.innerHTML = "<strong>" + escapeHtml(bucketKey) + "</strong><small>" + items.length + "</small>";
         btn.addEventListener("click", function() {
           state.mobilePlcBucket = isOpen ? "" : bucketKey;
+          state.mobilePlcSubBucket = "";
           renderMobilePlcList();
         });
         bucketRow.appendChild(btn);
@@ -1339,9 +1349,55 @@
       el.mobilePlcList.appendChild(bucketRow);
     }
 
-    var visibleEntries = useTwoLevel
+    var bucketEntries = useTwoLevel
       ? (state.mobilePlcBucket ? (buckets.get(state.mobilePlcBucket) || []) : [])
       : sortedEntries;
+
+    var visibleEntries = bucketEntries;
+    if (bucketEntries.length > 6) {
+      var subBuckets = new Map();
+      bucketEntries.forEach(function(entry) {
+        var subKey = plcSubBucketKey(entry[0]);
+        if (!subBuckets.has(subKey)) subBuckets.set(subKey, []);
+        subBuckets.get(subKey).push(entry);
+      });
+      if (subBuckets.size > 1) {
+        if (state.mobilePlcSubBucket && !subBuckets.has(state.mobilePlcSubBucket)) {
+          state.mobilePlcSubBucket = "";
+        }
+        if (!state.mobilePlcSubBucket && selectedPrefixes.length) {
+          var selectedSub = plcSubBucketKey(selectedPrefixes[0]);
+          if (subBuckets.has(selectedSub)) state.mobilePlcSubBucket = selectedSub;
+        }
+        var subRow = document.createElement("div");
+        subRow.className = "mobile-plc-bucket-row";
+        Array.from(subBuckets.entries()).sort(function(a, b) {
+          return a[0].localeCompare(b[0], "zh-CN", { numeric: true });
+        }).forEach(function(subEntry) {
+          var subKey = subEntry[0];
+          var subItems = subEntry[1];
+          var isSubOpen = state.mobilePlcSubBucket === subKey;
+          var hasSelectedInSub = subItems.some(function(entry) {
+            return selectedPrefixes.indexOf(entry[0]) !== -1;
+          });
+          var subBtn = document.createElement("button");
+          subBtn.type = "button";
+          subBtn.className = "mobile-plc-chip mobile-plc-bucket mobile-plc-subbucket";
+          subBtn.classList.toggle("active", isSubOpen);
+          subBtn.classList.toggle("has-selected", !isSubOpen && hasSelectedInSub);
+          subBtn.innerHTML = "<strong>" + escapeHtml(subKey) + "</strong><small>" + subItems.length + "</small>";
+          subBtn.addEventListener("click", function() {
+            state.mobilePlcSubBucket = isSubOpen ? "" : subKey;
+            renderMobilePlcList();
+          });
+          subRow.appendChild(subBtn);
+        });
+        el.mobilePlcList.appendChild(subRow);
+        visibleEntries = state.mobilePlcSubBucket ? (subBuckets.get(state.mobilePlcSubBucket) || []) : [];
+      }
+    } else {
+      state.mobilePlcSubBucket = "";
+    }
 
     if (visibleEntries.length > 0) {
       var chipRow = document.createElement("div");
@@ -1425,7 +1481,10 @@
   function selectRenderPrefixForAnnotation(annotation) {
     var prefix = renderPrefixForAnnotation(annotation);
     setRenderPrefix(prefix, { render: false });
-    if (prefix) state.mobilePlcBucket = plcBucketKey(prefix);
+    if (prefix) {
+      state.mobilePlcBucket = plcBucketKey(prefix);
+      state.mobilePlcSubBucket = plcSubBucketKey(prefix);
+    }
     var group = state.groups.find(function(item) {
       return item.isAuto && item.autoKey === prefix && groupVisibleInDrawing(item.id, state.currentDrawingId);
     });
