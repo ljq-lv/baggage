@@ -19,6 +19,7 @@ const mimeTypes = {
   ".js": "application/javascript; charset=utf-8",
   ".mjs": "application/javascript; charset=utf-8",
   ".json": "application/json; charset=utf-8",
+  ".webmanifest": "application/manifest+json; charset=utf-8",
   ".png": "image/png",
   ".jpg": "image/jpeg",
   ".jpeg": "image/jpeg",
@@ -27,8 +28,8 @@ const mimeTypes = {
   ".ico": "image/x-icon"
 };
 
-const COMPRESSIBLE_EXTS = new Set([".html", ".css", ".js", ".mjs", ".json", ".svg"]);
-const ALLOWED_ROOT_FILES = new Set(["index.html", "app.js", "styles.css", "favicon.ico"]);
+const COMPRESSIBLE_EXTS = new Set([".html", ".css", ".js", ".mjs", ".json", ".webmanifest", ".svg"]);
+const ALLOWED_ROOT_FILES = new Set(["index.html", "app.js", "styles.css", "sw.js", "manifest.webmanifest", "favicon.ico"]);
 const ALLOWED_STATIC_DIRS = new Set(["assets", "data"]);
 const ALLOWED_STATIC_EXTS = new Set(Object.keys(mimeTypes));
 
@@ -210,7 +211,8 @@ async function serveStatic(req, res) {
 
   const ext = path.extname(requestedPath).toLowerCase();
   const mimeType = mimeTypes[ext] || "application/octet-stream";
-  const isStatic = /\.(png|jpe?g|svg|ico|webp|css|js|mjs)$/.test(ext);
+  const isSw = path.basename(requestedPath) === "sw.js";
+  const isStatic = !isSw && /\.(png|jpe?g|svg|ico|webp|css|js|mjs)$/.test(ext);
   const cacheHeader = isStatic ? "public, max-age=86400" : "no-cache";
   const shouldGzip = COMPRESSIBLE_EXTS.has(ext) && info.size > 1024 && acceptsGzip(req);
 

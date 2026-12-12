@@ -51,14 +51,16 @@ await cp(path.join(root, "data", "drawings"), path.join(outputDir, "data", "draw
 
 const indexPath = path.join(outputDir, "index.html");
 const indexHtml = await readFile(indexPath, "utf8");
-await writeFile(
-  indexPath,
-  indexHtml.replace(
-    "</head>",
-    '    <meta name="theme-color" content="#0f766e">\n  </head>'
-  ),
-  "utf8"
-);
+if (!indexHtml.includes('name="theme-color"')) {
+  await writeFile(
+    indexPath,
+    indexHtml.replace(
+      "</head>",
+      '    <meta name="theme-color" content="#0f766e">\n  </head>'
+    ),
+    "utf8"
+  );
+}
 
 async function directorySize(directory) {
   let total = 0;
